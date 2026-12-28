@@ -84,6 +84,60 @@ struct OAuthTokenSet: Codable, Equatable {
     }
 }
 
+enum ReasoningEffort: String, Codable, CaseIterable, Identifiable {
+    case off = "off"
+    case none = "none"
+    case minimal = "minimal"
+    case low = "low"
+    case medium = "medium"
+    case high = "high"
+    case xhigh = "xhigh"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .off: return "默认（不传参数，兼容普通模型）"
+        case .none: return "关闭思考 (none)"
+        case .minimal: return "极低 (minimal)"
+        case .low: return "低 (low)"
+        case .medium: return "中 (medium)"
+        case .high: return "高 (high)"
+        case .xhigh: return "极高 (xhigh)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .off: return "默认"
+        case .none: return "none"
+        case .minimal: return "minimal"
+        case .low: return "low"
+        case .medium: return "medium"
+        case .high: return "high"
+        case .xhigh: return "xhigh"
+        }
+    }
+}
+
+enum ReasoningSummaryMode: String, Codable, CaseIterable, Identifiable {
+    case auto = "auto"
+    case detailed = "detailed"
+    case concise = "concise"
+    case none = "none"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto: return "自动 (auto)"
+        case .detailed: return "详细 (detailed)"
+        case .concise: return "精简 (concise)"
+        case .none: return "不返回摘要 (none)"
+        }
+    }
+}
+
 struct ProviderProfile: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var name: String
@@ -95,8 +149,67 @@ struct ProviderProfile: Identifiable, Codable, Equatable {
     var streamEnabled: Bool = true
     var supportsTools: Bool = true
     var supportsVision: Bool = true
+    var reasoningEffort: ReasoningEffort = .off
+    var reasoningSummary: ReasoningSummaryMode = .auto
     var customHeaders: [String: String] = [:]
     var oauthConfig: OAuth2Configuration = OAuth2Configuration()
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, baseURL, model, authMode, temperature, maxTokens
+        case streamEnabled, supportsTools, supportsVision
+        case reasoningEffort, reasoningSummary
+        case customHeaders, oauthConfig
+    }
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        baseURL: String,
+        model: String,
+        authMode: ProviderAuthMode,
+        temperature: Double = 0.7,
+        maxTokens: Int = 4096,
+        streamEnabled: Bool = true,
+        supportsTools: Bool = true,
+        supportsVision: Bool = true,
+        reasoningEffort: ReasoningEffort = .off,
+        reasoningSummary: ReasoningSummaryMode = .auto,
+        customHeaders: [String: String] = [:],
+        oauthConfig: OAuth2Configuration = OAuth2Configuration()
+    ) {
+        self.id = id
+        self.name = name
+        self.baseURL = baseURL
+        self.model = model
+        self.authMode = authMode
+        self.temperature = temperature
+        self.maxTokens = maxTokens
+        self.streamEnabled = streamEnabled
+        self.supportsTools = supportsTools
+        self.supportsVision = supportsVision
+        self.reasoningEffort = reasoningEffort
+        self.reasoningSummary = reasoningSummary
+        self.customHeaders = customHeaders
+        self.oauthConfig = oauthConfig
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.name = try c.decode(String.self, forKey: .name)
+        self.baseURL = try c.decode(String.self, forKey: .baseURL)
+        self.model = try c.decode(String.self, forKey: .model)
+        self.authMode = try c.decodeIfPresent(ProviderAuthMode.self, forKey: .authMode) ?? .apiKey
+        self.temperature = try c.decodeIfPresent(Double.self, forKey: .temperature) ?? 0.7
+        self.maxTokens = try c.decodeIfPresent(Int.self, forKey: .maxTokens) ?? 4096
+        self.streamEnabled = try c.decodeIfPresent(Bool.self, forKey: .streamEnabled) ?? true
+        self.supportsTools = try c.decodeIfPresent(Bool.self, forKey: .supportsTools) ?? true
+        self.supportsVision = try c.decodeIfPresent(Bool.self, forKey: .supportsVision) ?? true
+        self.reasoningEffort = try c.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort) ?? .off
+        self.reasoningSummary = try c.decodeIfPresent(ReasoningSummaryMode.self, forKey: .reasoningSummary) ?? .auto
+        self.customHeaders = try c.decodeIfPresent([String: String].self, forKey: .customHeaders) ?? [:]
+        self.oauthConfig = try c.decodeIfPresent(OAuth2Configuration.self, forKey: .oauthConfig) ?? OAuth2Configuration()
+    }
 
     var normalizedBaseURL: String {
         var url = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)

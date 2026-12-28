@@ -110,6 +110,14 @@ struct ChatView: View {
                             }
                         }
 
+                        Section(header: Text("思考程度 (Reasoning)")) {
+                            ForEach(ReasoningEffort.allCases) { effort in
+                                Button(action: { engine.setActiveReasoningEffort(effort) }) {
+                                    Label(effort.displayName, systemImage: engine.activeProfile.reasoningEffort == effort ? "checkmark" : "brain")
+                                }
+                            }
+                        }
+
                         Section(header: Text("切换模型配置")) {
                             ForEach(engine.profiles) { profile in
                                 Button(action: { engine.selectProfile(profile.id) }) {
@@ -139,7 +147,8 @@ struct ChatView: View {
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundColor(PGTheme.secondaryText)
                             }
-                            Text("\(engine.activeSession.mode.displayName) · 工作区: \(engine.activeWorkspaceName)")
+                            let effortTag = engine.activeProfile.reasoningEffort == .off ? "" : " · 思考:\(engine.activeProfile.reasoningEffort.shortLabel)"
+                            Text("\(engine.activeSession.mode.displayName)\(effortTag) · \(engine.activeWorkspaceName)")
                                 .font(.system(size: 10))
                                 .foregroundColor(PGTheme.secondaryText)
                         }

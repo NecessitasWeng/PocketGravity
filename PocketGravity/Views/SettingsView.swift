@@ -277,7 +277,24 @@ private struct ProviderEditorSheet: View {
                 }
 
                 // Model Capabilities & Parameters
-                Section(header: Text("推理参数")) {
+                Section(
+                    header: Text("推理参数与思考程度"),
+                    footer: Text("开启思考程度后（如 low / medium / high / xhigh），请求会自动携带 Responses API 的 reasoning.effort 参数，并自动省略 temperature 以兼容 GPT-5 / o3 / o4 系列模型。")
+                ) {
+                    Picker("思考程度 (Effort)", selection: $profile.reasoningEffort) {
+                        ForEach(ReasoningEffort.allCases) { effort in
+                            Text(effort.displayName).tag(effort)
+                        }
+                    }
+
+                    if profile.reasoningEffort != .off && profile.reasoningEffort != .none {
+                        Picker("思考摘要 (Summary)", selection: $profile.reasoningSummary) {
+                            ForEach(ReasoningSummaryMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                    }
+
                     VStack(alignment: .leading) {
                         HStack {
                             Text("Temperature")
@@ -289,7 +306,7 @@ private struct ProviderEditorSheet: View {
                         Slider(value: $profile.temperature, in: 0...1.5, step: 0.05)
                     }
 
-                    Stepper("Max Tokens：\(profile.maxTokens)", value: $profile.maxTokens, in: 256...32768, step: 512)
+                    Stepper("Max Output Tokens：\(profile.maxTokens)", value: $profile.maxTokens, in: 256...65536, step: 512)
                     Toggle("启用流式输出 (SSE)", isOn: $profile.streamEnabled)
                     Toggle("支持 Function Calling 工具调用", isOn: $profile.supportsTools)
                     Toggle("支持多模态图片识别 (Vision)", isOn: $profile.supportsVision)

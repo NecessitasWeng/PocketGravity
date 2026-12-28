@@ -191,6 +191,12 @@ final class AgentEngine: ObservableObject {
         StorageService.shared.saveSettings(settings)
     }
 
+    func setActiveReasoningEffort(_ effort: ReasoningEffort) {
+        var updated = activeProfile
+        updated.reasoningEffort = effort
+        saveProfile(updated)
+    }
+
     func deleteProfile(_ id: UUID) {
         guard profiles.count > 1 else { return }
         SecureVault.shared.clearSecrets(for: id)

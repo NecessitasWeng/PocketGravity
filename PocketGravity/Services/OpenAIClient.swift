@@ -168,10 +168,24 @@ final class OpenAIClient {
                         body["instructions"] = inst
                     }
 
-                    // Avoid passing temperature to o-series reasoning models that reject it
+                    if profile.reasoningEffort != .off {
+                        var reasoningObj: [String: Any] = [
+                            "effort": profile.reasoningEffort.rawValue
+                        ]
+                        if profile.reasoningEffort != .none && profile.reasoningSummary != .none {
+                            reasoningObj["summary"] = profile.reasoningSummary.rawValue
+                        }
+                        body["reasoning"] = reasoningObj
+                    }
+
+                    // Avoid passing temperature to reasoning models (GPT-5 / o-series) when reasoning is active
                     let lowerModel = modelName.lowercased()
-                    let isOSeries = lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") || lowerModel.hasPrefix("o4")
-                    if !isOSeries {
+                    let isReasoningFamily = lowerModel.hasPrefix("o1")
+                        || lowerModel.hasPrefix("o3")
+                        || lowerModel.hasPrefix("o4")
+                        || lowerModel.hasPrefix("gpt-5")
+                    let reasoningActive = profile.reasoningEffort != .off && profile.reasoningEffort != .none
+                    if !isReasoningFamily && !reasoningActive {
                         body["temperature"] = profile.temperature
                     }
 
