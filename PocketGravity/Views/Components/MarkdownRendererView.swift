@@ -1,0 +1,292 @@
+import SwiftUI
+import UIKit
+
+private enum MarkdownBlock: Identifiable {
+    case heading(id: Int, level: Int, text: String)
+    case code(id: Int, language: String, content: String)
+    case quote(id: Int, text: String)
+    case listItem(id: Int, bullet: String, text: String)
+    case divider(id: Int)
+    case paragraph(id: Int, text: String)
+
+    var id: Int {
+        switch self {
+        case .heading(let id, _, _),
+             .code(let id, _, _),
+             .quote(let id, _),
+             .listItem(let id, _, _),
+             .divider(let id),
+             .paragraph(let id, _):
+            return id
+        }
+    }
+}
+
+struct HTMLPreviewPayload: Identifiable {
+    let id = UUID()
+    let title: String
+    let html: String
+}
+
+/// Native iOS 15 SwiftUI Markdown renderer with fenced code blocks, 1-tap copy,
+/// live HTML Artifact preview button, and iOS 15 `AttributedString(markdown:)` inline styling.
+struct MarkdownRendererView: View {
+    let text: String
+    @State private var copiedBlockID: Int?
+    @State private var htmlPreview: HTMLPreviewPayload?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(parseBlocks(text)) { block in
+                switch block {
+                case .heading(_, let level, let content):
+                    inlineMarkdownText(content)
+                        .font(headingFont(level))
+                        .foregroundColor(PGTheme.primaryText)
+                        .padding(.top, level == 1 ? 6 : 3)
+
+                case .code(let id, let lang, let code):
+                    codeBlockView(id: id, language: lang, code: code)
+
+                case .quote(_, let content):
+                    HStack(alignment: .top, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(PGTheme.accentIndigo)
+                            .frame(width: 3)
+                        inlineMarkdownText(content)
+                            .font(.subheadline)
+                            .foregroundColor(PGTheme.secondaryText)
+                    }
+                    .padding(.vertical, 2)
+
+                case .listItem(_, let bullet, let content):
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(bullet)
+                            .font(.subheadline)
+                            .foregroundColor(PGTheme.accentCyan)
+                            .frame(minWidth: 16, alignment: .trailing)
+                        inlineMarkdownText(content)
+                            .font(.body)
+                            .foregroundColor(PGTheme.primaryText)
+                    }
+
+                case .divider:
+                    Divider().padding(.vertical, 4)
+
+                case .paragraph(_, let content):
+                    inlineMarkdownText(content)
+                        .font(.body)
+                        .foregroundColor(PGTheme.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .textSelection(.enabled)
+        .sheet(item: $htmlPreview) { payload in
+            NavigationView {
+                HTMLWebView(htmlContent: payload.html)
+                    .navigationTitle(payload.title)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .navigationBarTrailing) {
+                            Button("完成") { htmlPreview = nil }
+                        }
+                    }
+            }
+            .navigationViewStyle(.stack)
+        }
+    }
+
+    private func codeBlockView(id: Int, language: String, code: String) -> some View {
+        let lowerLang = language.lowercased()
+        let isHTML = lowerLang == "html" || lowerLang == "htm" || code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("<!doctype html")
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(language.isEmpty ? "code" : language)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(Color.white.opacity(0.75))
+
+                Spacer()
+
+                if isHTML {
+                    Button(action: {
+                        htmlPreview = HTMLPreviewPayload(title: "HTML 实时预览", html: code)
+                    }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "play.fill")
+                            Text("预览")
+                        }
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(PGTheme.accentCyan)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button(action: {
+                    UIPasteboard.general.string = code
+                    copiedBlockID = id
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        if copiedBlockID == id { copiedBlockID = nil }
+                    }
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: copiedBlockID == id ? "checkmark" : "doc.on.doc")
+                        Text(copiedBlockID == id ? "已复制" : "复制")
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(copiedBlockID == id ? PGTheme.accentEmerald : Color.white.opacity(0.8))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.white.opacity(0.06))
+
+            ScrollView(.horizontal, showsIndicators: true) {
+                Text(code)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundColor(Color(red: 0.88, green: 0.93, blue: 0.99))
+                    .padding(12)
+                    .fixedSize(horizontal: true, vertical: true)
+            }
+        }
+        .background(PGTheme.codeBackground)
+        .cornerRadius(10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(PGTheme.subtleBorder, lineWidth: 1)
+        )
+    }
+
+    private func headingFont(_ level: Int) -> Font {
+        switch level {
+        case 1: return .system(size: 20, weight: .bold)
+        case 2: return .system(size: 17, weight: .bold)
+        default: return .system(size: 15.5, weight: .semibold)
+        }
+    }
+
+    private func inlineMarkdownText(_ raw: String) -> Text {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if let attr = try? AttributedString(markdown: raw, options: options) {
+            return Text(attr)
+        }
+        return Text(raw)
+    }
+
+    private func parseBlocks(_ raw: String) -> [MarkdownBlock] {
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var blocks: [MarkdownBlock] = []
+        var nextID = 0
+        var idx = 0
+        var paragraphBuffer: [String] = []
+
+        func flushParagraph() {
+            guard !paragraphBuffer.isEmpty else { return }
+            let joined = paragraphBuffer.joined(separator: "\n")
+            blocks.append(.paragraph(id: nextID, text: joined))
+            nextID += 1
+            paragraphBuffer.removeAll()
+        }
+
+        while idx < lines.count {
+            let line = lines[idx]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            // Fenced code block
+            if trimmed.hasPrefix("```") {
+                flushParagraph()
+                let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                var codeLines: [String] = []
+                idx += 1
+                while idx < lines.count {
+                    if lines[idx].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                        idx += 1
+                        break
+                    }
+                    codeLines.append(lines[idx])
+                    idx += 1
+                }
+                blocks.append(.code(id: nextID, language: lang, content: codeLines.joined(separator: "\n")))
+                nextID += 1
+                continue
+            }
+
+            if trimmed.isEmpty {
+                flushParagraph()
+                idx += 1
+                continue
+            }
+
+            // Divider
+            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                flushParagraph()
+                blocks.append(.divider(id: nextID))
+                nextID += 1
+                idx += 1
+                continue
+            }
+
+            // Heading
+            if trimmed.hasPrefix("### ") {
+                flushParagraph()
+                blocks.append(.heading(id: nextID, level: 3, text: String(trimmed.dropFirst(4))))
+                nextID += 1
+                idx += 1
+                continue
+            } else if trimmed.hasPrefix("## ") {
+                flushParagraph()
+                blocks.append(.heading(id: nextID, level: 2, text: String(trimmed.dropFirst(3))))
+                nextID += 1
+                idx += 1
+                continue
+            } else if trimmed.hasPrefix("# ") {
+                flushParagraph()
+                blocks.append(.heading(id: nextID, level: 1, text: String(trimmed.dropFirst(2))))
+                nextID += 1
+                idx += 1
+                continue
+            }
+
+            // Blockquote
+            if trimmed.hasPrefix("> ") {
+                flushParagraph()
+                blocks.append(.quote(id: nextID, text: String(trimmed.dropFirst(2))))
+                nextID += 1
+                idx += 1
+                continue
+            }
+
+            // Unordered list
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                flushParagraph()
+                blocks.append(.listItem(id: nextID, bullet: "•", text: String(trimmed.dropFirst(2))))
+                nextID += 1
+                idx += 1
+                continue
+            }
+
+            // Ordered list (e.g. "1. item")
+            if let dotRange = trimmed.range(of: ". "),
+               dotRange.lowerBound > trimmed.startIndex,
+               trimmed[..<dotRange.lowerBound].allSatisfy({ $0.isNumber }) {
+                flushParagraph()
+                let num = String(trimmed[..<dotRange.lowerBound]) + "."
+                let rest = String(trimmed[dotRange.upperBound...])
+                blocks.append(.listItem(id: nextID, bullet: num, text: rest))
+                nextID += 1
+                idx += 1
+                continue
+            }
+
+            paragraphBuffer.append(line)
+            idx += 1
+        }
+
+        flushParagraph()
+        return blocks
+    }
+}
