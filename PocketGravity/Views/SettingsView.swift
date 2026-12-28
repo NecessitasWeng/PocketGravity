@@ -588,7 +588,7 @@ private struct ProviderEditorSheet: View {
                     Button("打开浏览器输入验证码") {
                         let target = ch.verificationURIComplete ?? ch.verificationURI
                         if let u = URL(string: target) {
-                            UIApplication.shared.open(u)
+                            UIApplication.shared.open(u, options: [:], completionHandler: nil)
                         }
                     }
                     .font(.system(size: 14, weight: .semibold))
@@ -650,7 +650,7 @@ private struct ProviderEditorSheet: View {
 
                 let target = challenge.verificationURIComplete ?? challenge.verificationURI
                 if let url = URL(string: target) {
-                    UIApplication.shared.open(url)
+                    UIApplication.shared.open(url, options: [:], completionHandler: nil)
                 }
 
                 let tokenSet = try await OAuthService.shared.pollDeviceToken(profile: profile, challenge: challenge)
