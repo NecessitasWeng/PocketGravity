@@ -55,8 +55,9 @@ struct SettingsView: View {
                         }
                     }
                     .onDelete { offsets in
-                        for idx in offsets {
-                            engine.deleteProfile(engine.profiles[idx].id)
+                        let ids = offsets.map { engine.profiles[$0].id }
+                        for id in ids {
+                            engine.deleteProfile(id)
                         }
                     }
 

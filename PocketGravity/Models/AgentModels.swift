@@ -86,6 +86,7 @@ struct ToolCallRecord: Identifiable, Codable, Equatable {
         switch toolName {
         case "web_search": return "联网搜索"
         case "fetch_url": return "抓取网页正文"
+        case "read_skill": return "加载 SKILL.md 技能"
         case "list_files": return "浏览工作区文件"
         case "read_file": return "读取文件"
         case "write_file": return "写入文件"
@@ -108,6 +109,7 @@ struct ToolCallRecord: Identifiable, Codable, Equatable {
         switch toolName {
         case "web_search": return "magnifyingglass.circle.fill"
         case "fetch_url": return "globe"
+        case "read_skill": return "puzzlepiece.extension.fill"
         case "list_files": return "folder.fill"
         case "read_file": return "doc.text"
         case "write_file": return "doc.badge.plus"

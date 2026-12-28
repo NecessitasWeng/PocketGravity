@@ -137,8 +137,9 @@ struct SkillsView: View {
                         .padding(.vertical, 4)
                     }
                     .onDelete { offsets in
-                        for idx in offsets {
-                            engine.deleteSkill(engine.skills[idx])
+                        let toDelete = offsets.map { engine.skills[$0] }
+                        for skill in toDelete {
+                            engine.deleteSkill(skill)
                         }
                     }
                 }

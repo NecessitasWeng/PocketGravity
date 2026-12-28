@@ -254,7 +254,8 @@ struct ChatView: View {
         VStack(spacing: 18) {
             ZStack {
                 Circle()
-                    .fill(PGTheme.brandGradient.opacity(0.18))
+                    .fill(PGTheme.brandGradient)
+                    .opacity(0.18)
                     .frame(width: 72, height: 72)
                 Image(systemName: "sparkles")
                     .font(.system(size: 32, weight: .semibold))
