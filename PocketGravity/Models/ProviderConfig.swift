@@ -106,16 +106,24 @@ struct ProviderProfile: Identifiable, Codable, Equatable {
         return url
     }
 
-    var chatCompletionsURL: URL? {
+    var responsesURL: URL? {
         let base = normalizedBaseURL
-        if base.hasSuffix("/chat/completions") {
+        if base.hasSuffix("/responses") {
             return URL(string: base)
         }
-        return URL(string: base + "/chat/completions")
+        if base.hasSuffix("/chat/completions") {
+            let stripped = String(base.dropLast("/chat/completions".count))
+            return URL(string: stripped + "/responses")
+        }
+        return URL(string: base + "/responses")
     }
 
     var modelsURL: URL? {
         let base = normalizedBaseURL
+        if base.hasSuffix("/responses") {
+            let stripped = String(base.dropLast("/responses".count))
+            return URL(string: stripped + "/models")
+        }
         if base.hasSuffix("/chat/completions") {
             let stripped = String(base.dropLast("/chat/completions".count))
             return URL(string: stripped + "/models")

@@ -451,14 +451,12 @@ final class AgentToolRegistry {
     ) -> [String: Any] {
         [
             "type": "function",
-            "function": [
-                "name": name,
-                "description": description,
-                "parameters": [
-                    "type": "object",
-                    "properties": properties,
-                    "required": required
-                ]
+            "name": name,
+            "description": description,
+            "parameters": [
+                "type": "object",
+                "properties": properties,
+                "required": required
             ]
         ]
     }

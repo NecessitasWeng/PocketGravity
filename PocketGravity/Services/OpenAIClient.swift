@@ -25,10 +25,18 @@ struct StreamToolCallDelta {
     let argumentsChunk: String?
 }
 
+struct StreamToolCallComplete {
+    let index: Int
+    let id: String
+    let name: String
+    let fullArguments: String
+}
+
 enum LLMStreamEvent {
     case content(String)
     case reasoning(String)
     case toolCallDelta(StreamToolCallDelta)
+    case toolCallComplete(StreamToolCallComplete)
     case finished
 }
 
@@ -122,18 +130,20 @@ private final class ByteBufferedSSEDelegate: NSObject, URLSessionDataDelegate {
     }
 }
 
+/// OpenAI Responses API (`/v1/responses`) native streaming & tool-calling client.
 final class OpenAIClient {
     static let shared = OpenAIClient()
 
-    func streamChatCompletion(
+    func streamResponse(
         profile: ProviderProfile,
-        messagesPayload: [[String: Any]],
+        instructions: String?,
+        inputItems: [[String: Any]],
         toolsPayload: [[String: Any]]?
     ) -> AsyncThrowingStream<LLMStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    guard let url = profile.chatCompletionsURL else {
+                    guard let url = profile.responsesURL else {
                         throw OpenAIClientError.invalidURL(profile.baseURL)
                     }
 
@@ -146,14 +156,27 @@ final class OpenAIClient {
                         throw OpenAIClientError.missingCredentials
                     }
 
+                    let modelName = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
                     var body: [String: Any] = [
-                        "model": profile.model.trimmingCharacters(in: .whitespacesAndNewlines),
-                        "messages": messagesPayload,
-                        "temperature": profile.temperature,
-                        "stream": profile.streamEnabled
+                        "model": modelName,
+                        "input": inputItems,
+                        "stream": profile.streamEnabled,
+                        "store": false
                     ]
+
+                    if let inst = instructions?.trimmingCharacters(in: .whitespacesAndNewlines), !inst.isEmpty {
+                        body["instructions"] = inst
+                    }
+
+                    // Avoid passing temperature to o-series reasoning models that reject it
+                    let lowerModel = modelName.lowercased()
+                    let isOSeries = lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") || lowerModel.hasPrefix("o4")
+                    if !isOSeries {
+                        body["temperature"] = profile.temperature
+                    }
+
                     if profile.maxTokens > 0 {
-                        body["max_tokens"] = profile.maxTokens
+                        body["max_output_tokens"] = profile.maxTokens
                     }
                     if let tools = toolsPayload, !tools.isEmpty, profile.supportsTools {
                         body["tools"] = tools
@@ -196,6 +219,8 @@ final class OpenAIClient {
         }
     }
 
+    // MARK: - Responses API SSE Stream Parser
+
     private func performStreamingRequest(
         request: URLRequest,
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
@@ -217,6 +242,12 @@ final class OpenAIClient {
             }
         }
 
+        var currentEventName: String = ""
+        var itemIDToIndex: [String: Int] = [:]
+        var nextFallbackIndex: Int = 0
+        var receivedAnyText = false
+        var receivedAnyToolCall = false
+
         for try await rawLine in lineStream {
             try Task.checkCancellation()
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -224,11 +255,15 @@ final class OpenAIClient {
                 continue
             }
 
+            if trimmed.hasPrefix("event:") {
+                currentEventName = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                continue
+            }
+
             let payloadString: String
             if trimmed.hasPrefix("data:") {
                 payloadString = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             } else if trimmed.hasPrefix("{") {
-                // Some relays return a single JSON object even when stream=true
                 payloadString = trimmed
             } else {
                 continue
@@ -248,17 +283,144 @@ final class OpenAIClient {
                 throw OpenAIClientError.httpError(400, msg)
             }
 
-            guard let choices = json["choices"] as? [[String: Any]], let first = choices.first else {
-                continue
-            }
+            let eventType = (json["type"] as? String) ?? currentEventName
 
-            if let delta = first["delta"] as? [String: Any] {
-                emitEvents(from: delta, to: continuation)
-            } else if let message = first["message"] as? [String: Any] {
-                emitEvents(from: message, to: continuation)
+            switch eventType {
+            case "response.output_text.delta":
+                if let delta = json["delta"] as? String, !delta.isEmpty {
+                    receivedAnyText = true
+                    continuation.yield(.content(delta))
+                }
+
+            case "response.reasoning_summary_text.delta",
+                 "response.reasoning_text.delta",
+                 "response.reasoning.delta":
+                if let delta = json["delta"] as? String, !delta.isEmpty {
+                    continuation.yield(.reasoning(delta))
+                }
+
+            case "response.output_item.added":
+                if let item = json["item"] as? [String: Any],
+                   (item["type"] as? String) == "function_call" {
+                    let outputIdx = (json["output_index"] as? Int) ?? nextFallbackIndex
+                    nextFallbackIndex = max(nextFallbackIndex, outputIdx + 1)
+
+                    if let itemID = item["id"] as? String, !itemID.isEmpty {
+                        itemIDToIndex[itemID] = outputIdx
+                    }
+                    let callID = (item["call_id"] as? String)
+                        ?? (item["id"] as? String)
+                        ?? "call_\(UUID().uuidString.prefix(8))"
+                    let name = item["name"] as? String
+                    let initialArgs = item["arguments"] as? String
+
+                    receivedAnyToolCall = true
+                    continuation.yield(.toolCallDelta(StreamToolCallDelta(
+                        index: outputIdx,
+                        id: callID,
+                        name: name,
+                        argumentsChunk: (initialArgs?.isEmpty == false) ? initialArgs : nil
+                    )))
+                }
+
+            case "response.function_call_arguments.delta":
+                let itemID = json["item_id"] as? String
+                let outputIdx: Int
+                if let idx = json["output_index"] as? Int {
+                    outputIdx = idx
+                } else if let iid = itemID, let mapped = itemIDToIndex[iid] {
+                    outputIdx = mapped
+                } else {
+                    outputIdx = max(0, nextFallbackIndex - 1)
+                }
+                if let iid = itemID, !iid.isEmpty {
+                    itemIDToIndex[iid] = outputIdx
+                }
+                if let delta = json["delta"] as? String, !delta.isEmpty {
+                    receivedAnyToolCall = true
+                    continuation.yield(.toolCallDelta(StreamToolCallDelta(
+                        index: outputIdx,
+                        id: nil,
+                        name: nil,
+                        argumentsChunk: delta
+                    )))
+                }
+
+            case "response.output_item.delta":
+                // Handle alternate Responses relay delta envelopes
+                if let deltaObj = json["delta"] as? [String: Any] {
+                    let outputIdx = (json["output_index"] as? Int) ?? max(0, nextFallbackIndex - 1)
+                    if let argsDelta = deltaObj["arguments"] as? String, !argsDelta.isEmpty {
+                        receivedAnyToolCall = true
+                        continuation.yield(.toolCallDelta(StreamToolCallDelta(
+                            index: outputIdx,
+                            id: nil,
+                            name: nil,
+                            argumentsChunk: argsDelta
+                        )))
+                    } else if let textDelta = deltaObj["text"] as? String, !textDelta.isEmpty {
+                        receivedAnyText = true
+                        continuation.yield(.content(textDelta))
+                    }
+                }
+
+            case "response.output_item.done":
+                if let item = json["item"] as? [String: Any],
+                   (item["type"] as? String) == "function_call" {
+                    let outputIdx: Int
+                    if let idx = json["output_index"] as? Int {
+                        outputIdx = idx
+                    } else if let iid = item["id"] as? String, let mapped = itemIDToIndex[iid] {
+                        outputIdx = mapped
+                    } else {
+                        outputIdx = nextFallbackIndex
+                        nextFallbackIndex += 1
+                    }
+                    let callID = (item["call_id"] as? String)
+                        ?? (item["id"] as? String)
+                        ?? "call_\(UUID().uuidString.prefix(8))"
+                    let name = (item["name"] as? String) ?? ""
+                    let args = (item["arguments"] as? String) ?? "{}"
+                    if !name.isEmpty {
+                        receivedAnyToolCall = true
+                        continuation.yield(.toolCallComplete(StreamToolCallComplete(
+                            index: outputIdx,
+                            id: callID,
+                            name: name,
+                            fullArguments: args
+                        )))
+                    }
+                }
+
+            case "response.failed":
+                if let resp = json["response"] as? [String: Any],
+                   let err = resp["error"] as? [String: Any],
+                   let msg = err["message"] as? String {
+                    throw OpenAIClientError.httpError(400, msg)
+                }
+                throw OpenAIClientError.httpError(400, "Responses 请求失败：\(payloadString)")
+
+            case "error":
+                let msg = (json["message"] as? String) ?? payloadString
+                throw OpenAIClientError.httpError(400, msg)
+
+            case "response.completed", "response.incomplete":
+                // Fallback if a relay skipped delta events and only returned the completed response object
+                if !receivedAnyText && !receivedAnyToolCall,
+                   let resp = json["response"] as? [String: Any] {
+                    emitEventsFromResponseObject(resp, to: continuation)
+                }
+
+            default:
+                // Fallback if server returned a full non-streamed Responses JSON directly
+                if json["output"] != nil && !receivedAnyText && !receivedAnyToolCall {
+                    emitEventsFromResponseObject(json, to: continuation)
+                }
             }
         }
     }
+
+    // MARK: - Non-Streaming Responses API
 
     private func performNonStreamingRequest(
         request: URLRequest,
@@ -272,35 +434,75 @@ final class OpenAIClient {
             let body = String(data: data, encoding: .utf8) ?? ""
             throw OpenAIClientError.httpError(http.statusCode, body)
         }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = json["choices"] as? [[String: Any]],
-              let first = choices.first,
-              let message = first["message"] as? [String: Any] else {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             let body = String(data: data, encoding: .utf8) ?? ""
             throw OpenAIClientError.invalidResponse(String(body.prefix(300)))
         }
-        emitEvents(from: message, to: continuation)
+        if let err = json["error"] as? [String: Any], let msg = err["message"] as? String {
+            throw OpenAIClientError.httpError(400, msg)
+        }
+        emitEventsFromResponseObject(json, to: continuation)
     }
 
-    private func emitEvents(
-        from dict: [String: Any],
+    private func emitEventsFromResponseObject(
+        _ resp: [String: Any],
         to continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
     ) {
-        if let reasoning = (dict["reasoning_content"] as? String) ?? (dict["reasoning"] as? String), !reasoning.isEmpty {
-            continuation.yield(.reasoning(reasoning))
-        }
-        if let content = dict["content"] as? String, !content.isEmpty {
-            continuation.yield(.content(content))
-        }
-        if let toolCalls = dict["tool_calls"] as? [[String: Any]] {
-            for (fallbackIdx, tc) in toolCalls.enumerated() {
-                let idx = (tc["index"] as? Int) ?? fallbackIdx
-                let id = tc["id"] as? String
-                let fn = tc["function"] as? [String: Any]
-                let name = fn?["name"] as? String
-                let args = fn?["arguments"] as? String
-                continuation.yield(.toolCallDelta(StreamToolCallDelta(index: idx, id: id, name: name, argumentsChunk: args)))
+        var emittedText = false
+        if let outputItems = resp["output"] as? [[String: Any]] {
+            for (idx, item) in outputItems.enumerated() {
+                let itemType = (item["type"] as? String) ?? ""
+                switch itemType {
+                case "message":
+                    if let contentArr = item["content"] as? [[String: Any]] {
+                        for part in contentArr {
+                            let pType = (part["type"] as? String) ?? ""
+                            if (pType == "output_text" || pType == "text"),
+                               let text = part["text"] as? String, !text.isEmpty {
+                                emittedText = true
+                                continuation.yield(.content(text))
+                            }
+                        }
+                    }
+
+                case "reasoning":
+                    if let summaryArr = item["summary"] as? [[String: Any]] {
+                        for part in summaryArr {
+                            if let text = part["text"] as? String, !text.isEmpty {
+                                continuation.yield(.reasoning(text))
+                            }
+                        }
+                    } else if let contentArr = item["content"] as? [[String: Any]] {
+                        for part in contentArr {
+                            if let text = part["text"] as? String, !text.isEmpty {
+                                continuation.yield(.reasoning(text))
+                            }
+                        }
+                    }
+
+                case "function_call":
+                    let callID = (item["call_id"] as? String)
+                        ?? (item["id"] as? String)
+                        ?? "call_\(UUID().uuidString.prefix(8))"
+                    let name = (item["name"] as? String) ?? ""
+                    let args = (item["arguments"] as? String) ?? "{}"
+                    if !name.isEmpty {
+                        continuation.yield(.toolCallComplete(StreamToolCallComplete(
+                            index: idx,
+                            id: callID,
+                            name: name,
+                            fullArguments: args
+                        )))
+                    }
+
+                default:
+                    break
+                }
             }
+        }
+
+        if !emittedText, let outputText = resp["output_text"] as? String, !outputText.isEmpty {
+            continuation.yield(.content(outputText))
         }
     }
 
@@ -337,21 +539,31 @@ final class OpenAIClient {
             throw OpenAIClientError.invalidResponse("接口未返回标准 OpenAI models 列表")
         }
 
-        let ids = list.compactMap { $0["id"] as? String }.sorted()
-        return ids
+        return list.compactMap { $0["id"] as? String }.sorted()
     }
 
     func testConnection(profile: ProviderProfile) async throws -> String {
-        let testMessages: [[String: Any]] = [
-            ["role": "user", "content": "Reply with just OK."]
+        let testInput: [[String: Any]] = [
+            [
+                "type": "message",
+                "role": "user",
+                "content": [
+                    ["type": "input_text", "text": "Reply with just OK."]
+                ]
+            ]
         ]
         var reply = ""
-        for try await event in streamChatCompletion(profile: profile, messagesPayload: testMessages, toolsPayload: nil) {
+        for try await event in streamResponse(
+            profile: profile,
+            instructions: nil,
+            inputItems: testInput,
+            toolsPayload: nil
+        ) {
             if case .content(let chunk) = event {
                 reply += chunk
             }
         }
         let cleaned = reply.trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "连接成功（模型已响应）" : "连接成功：\(cleaned)"
+        return cleaned.isEmpty ? "连接成功（Responses 接口已响应）" : "连接成功：\(cleaned)"
     }
 }

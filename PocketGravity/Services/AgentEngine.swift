@@ -369,11 +369,15 @@ final class AgentEngine: ObservableObject {
                     ? AgentToolRegistry.shared.openAIToolsSchema(settings: currentSettings, hasEnabledSkills: !enabledSkills.isEmpty)
                     : nil
 
-                let messagesPayload = self.buildOpenAIMessagesPayload(
-                    session: self.sessions[sessionIdx],
-                    profile: profile,
+                let instructionsText = self.buildSystemPrompt(
+                    workspace: workspace,
+                    mode: mode,
                     settings: currentSettings,
                     skills: enabledSkills
+                )
+                let inputItems = self.buildResponsesInputPayload(
+                    session: self.sessions[sessionIdx],
+                    profile: profile
                 )
 
                 // Append placeholder assistant message for live streaming
@@ -393,9 +397,10 @@ final class AgentEngine: ObservableObject {
                 var explicitReasoningAccumulator = ""
 
                 do {
-                    let stream = OpenAIClient.shared.streamChatCompletion(
+                    let stream = OpenAIClient.shared.streamResponse(
                         profile: profile,
-                        messagesPayload: messagesPayload,
+                        instructions: instructionsText,
+                        inputItems: inputItems,
                         toolsPayload: toolsSchema
                     )
 
@@ -424,6 +429,23 @@ final class AgentEngine: ObservableObject {
                             if let args = delta.argumentsChunk, !args.isEmpty { builder.args += args }
                             toolBuilders[delta.index] = builder
 
+                            let liveRecords = toolBuilders.keys.sorted().map { k -> ToolCallRecord in
+                                let b = toolBuilders[k]!
+                                return ToolCallRecord(
+                                    id: b.id,
+                                    toolName: b.name.isEmpty ? "preparing_tool" : b.name,
+                                    argumentsJSON: b.args,
+                                    status: .running
+                                )
+                            }
+                            self.sessions[sIdx].messages[msgIdx].toolCalls = liveRecords
+
+                        case .toolCallComplete(let complete):
+                            toolBuilders[complete.index] = (
+                                id: complete.id,
+                                name: complete.name,
+                                args: complete.fullArguments
+                            )
                             let liveRecords = toolBuilders.keys.sorted().map { k -> ToolCallRecord in
                                 let b = toolBuilders[k]!
                                 return ToolCallRecord(
@@ -663,23 +685,11 @@ final class AgentEngine: ObservableObject {
         return parts.joined(separator: "\n\n")
     }
 
-    private func buildOpenAIMessagesPayload(
+    private func buildResponsesInputPayload(
         session: ConversationSession,
-        profile: ProviderProfile,
-        settings: AppSettings,
-        skills: [AgentSkill]
+        profile: ProviderProfile
     ) -> [[String: Any]] {
-        var result: [[String: Any]] = [
-            [
-                "role": "system",
-                "content": buildSystemPrompt(
-                    workspace: session.workspaceName,
-                    mode: session.mode,
-                    settings: settings,
-                    skills: skills
-                )
-            ]
-        ]
+        var inputItems: [[String: Any]] = []
 
         // Keep recent context window manageable on mobile while preserving tool call pairs
         let recentMessages = Array(session.messages.suffix(48))
@@ -687,62 +697,64 @@ final class AgentEngine: ObservableObject {
         for msg in recentMessages {
             switch msg.role {
             case .system:
-                result.append(["role": "system", "content": msg.content])
+                if !msg.content.isEmpty {
+                    inputItems.append([
+                        "type": "message",
+                        "role": "developer",
+                        "content": [["type": "input_text", "text": msg.content]]
+                    ])
+                }
 
             case .user:
+                var contentParts: [[String: Any]] = []
+                if !msg.content.isEmpty {
+                    contentParts.append(["type": "input_text", "text": msg.content])
+                }
                 if !msg.attachments.isEmpty && profile.supportsVision {
-                    var contentParts: [[String: Any]] = []
-                    if !msg.content.isEmpty {
-                        contentParts.append(["type": "text", "text": msg.content])
-                    }
                     for att in msg.attachments where att.kind == .image {
                         contentParts.append([
-                            "type": "image_url",
-                            "image_url": ["url": "data:\(att.mimeType);base64,\(att.base64Data)"]
+                            "type": "input_image",
+                            "image_url": "data:\(att.mimeType);base64,\(att.base64Data)"
                         ])
                     }
-                    result.append(["role": "user", "content": contentParts])
-                } else {
-                    result.append(["role": "user", "content": msg.content])
+                }
+                if !contentParts.isEmpty {
+                    inputItems.append([
+                        "type": "message",
+                        "role": "user",
+                        "content": contentParts
+                    ])
                 }
 
             case .assistant:
-                var dict: [String: Any] = ["role": "assistant"]
                 if !msg.content.isEmpty {
-                    dict["content"] = msg.content
-                } else if !msg.toolCalls.isEmpty {
-                    dict["content"] = NSNull()
-                } else {
-                    dict["content"] = ""
+                    inputItems.append([
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [["type": "output_text", "text": msg.content]]
+                    ])
                 }
-
-                if !msg.toolCalls.isEmpty {
-                    let callsPayload: [[String: Any]] = msg.toolCalls.map { tc in
-                        [
-                            "id": tc.id,
-                            "type": "function",
-                            "function": [
-                                "name": tc.toolName,
-                                "arguments": tc.argumentsJSON.isEmpty ? "{}" : tc.argumentsJSON
-                            ]
-                        ]
-                    }
-                    dict["tool_calls"] = callsPayload
+                for tc in msg.toolCalls {
+                    inputItems.append([
+                        "type": "function_call",
+                        "call_id": tc.id,
+                        "name": tc.toolName,
+                        "arguments": tc.argumentsJSON.isEmpty ? "{}" : tc.argumentsJSON
+                    ])
                 }
-                result.append(dict)
 
             case .tool:
                 if let callID = msg.toolCallID {
-                    result.append([
-                        "role": "tool",
-                        "tool_call_id": callID,
-                        "content": msg.content
+                    inputItems.append([
+                        "type": "function_call_output",
+                        "call_id": callID,
+                        "output": msg.content
                     ])
                 }
             }
         }
 
-        return result
+        return inputItems
     }
 
     // MARK: - Inline <think> Parser & Haptics
