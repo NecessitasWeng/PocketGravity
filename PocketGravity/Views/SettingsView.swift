@@ -215,6 +215,9 @@ private struct ProviderEditorSheet: View {
     @State private var isTesting = false
     @State private var testResult: String?
 
+    @State private var newHeaderKey: String = ""
+    @State private var newHeaderValue: String = ""
+
     var body: some View {
         NavigationView {
             Form {
@@ -292,6 +295,9 @@ private struct ProviderEditorSheet: View {
                     Toggle("支持多模态图片识别 (Vision)", isOn: $profile.supportsVision)
                 }
 
+                // Custom HTTP Headers
+                customHeadersSection
+
                 // Connection Test
                 Section {
                     Button(action: testConnectionAction) {
@@ -326,6 +332,7 @@ private struct ProviderEditorSheet: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("保存") {
                         devicePollTask?.cancel()
+                        commitPendingHeaderDraft()
                         persistSecrets()
                         onSave(profile)
                         presentationMode.wrappedValue.dismiss()
@@ -380,6 +387,69 @@ private struct ProviderEditorSheet: View {
         let q = modelFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty { return fetchedModels }
         return fetchedModels.filter { $0.localizedCaseInsensitiveContains(q) }
+    }
+
+    private var sortedHeaderKeys: [String] {
+        profile.customHeaders.keys.sorted()
+    }
+
+    private var customHeadersSection: some View {
+        Section(
+            header: Text("自定义请求头 (HTTP Headers)"),
+            footer: Text("用于网关鉴权或服务商文档要求的附加请求头（如 HTTP-Referer、X-Title 等）。")
+        ) {
+            if !sortedHeaderKeys.isEmpty {
+                ForEach(sortedHeaderKeys, id: \.self) { key in
+                    HStack(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(key)
+                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                .foregroundColor(PGTheme.primaryText)
+                            Text(profile.customHeaders[key] ?? "")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundColor(PGTheme.secondaryText)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                        Button(action: {
+                            profile.customHeaders.removeValue(forKey: key)
+                        }) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 13))
+                                .foregroundColor(PGTheme.accentRose)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            TextField("Header 名称（如 HTTP-Referer / X-Title）", text: $newHeaderKey)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+                .font(.system(size: 13, design: .monospaced))
+
+            TextField("Header 值", text: $newHeaderValue)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+                .font(.system(size: 13, design: .monospaced))
+
+            Button(action: commitPendingHeaderDraft) {
+                Label("添加 / 更新请求头", systemImage: "plus.circle")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(PGTheme.accentIndigo)
+            }
+            .disabled(newHeaderKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
+    private func commitPendingHeaderDraft() {
+        let k = newHeaderKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let v = newHeaderValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty else { return }
+        profile.customHeaders[k] = v
+        newHeaderKey = ""
+        newHeaderValue = ""
     }
 
     // MARK: - Auth Mode Sections
@@ -669,6 +739,7 @@ private struct ProviderEditorSheet: View {
     }
 
     private func fetchModelsAction() {
+        commitPendingHeaderDraft()
         persistSecrets()
         isFetchingModels = true
         authMessage = nil
@@ -691,6 +762,7 @@ private struct ProviderEditorSheet: View {
     }
 
     private func testConnectionAction() {
+        commitPendingHeaderDraft()
         persistSecrets()
         isTesting = true
         testResult = nil
