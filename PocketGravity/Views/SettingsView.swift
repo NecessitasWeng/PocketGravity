@@ -475,9 +475,14 @@ private struct ProviderEditorSheet: View {
     }
 
     private func commitPendingHeaderDraft() {
-        let k = newHeaderKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let k = OpenAIClient.sanitizeHeaderName(newHeaderKey)
         let v = newHeaderValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty else { return }
+        if OpenAIClient.isForbiddenHeaderName(k) {
+            authIsError = true
+            authMessage = "请求头「\(k)」属于 HTTP/2 传输层保留头，修改会导致连接/SSL 异常，已自动拦截。"
+            return
+        }
         profile.customHeaders[k] = v
         newHeaderKey = ""
         newHeaderValue = ""

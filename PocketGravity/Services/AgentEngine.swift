@@ -494,6 +494,9 @@ final class AgentEngine: ObservableObject {
                             }
                             self.sessions[sIdx].messages[msgIdx].toolCalls = liveRecords
 
+                        case .retrying(let attempt, let maxAttempts, let reason):
+                            self.liveFocusText = "连接波动（\(reason)），正在自动重连 \(attempt)/\(maxAttempts)..."
+
                         case .finished:
                             break
                         }
@@ -516,12 +519,13 @@ final class AgentEngine: ObservableObject {
                         break
                     }
 
-                    self.bannerError = error.localizedDescription
+                    let detailed = OpenAIClient.detailedErrorDescription(error)
+                    self.bannerError = detailed
                     if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionID }),
                        msgIdx < self.sessions[sIdx].messages.count {
                         self.sessions[sIdx].messages[msgIdx].isStreaming = false
                         if self.sessions[sIdx].messages[msgIdx].content.isEmpty {
-                            self.sessions[sIdx].messages[msgIdx].content = "请求失败：\(error.localizedDescription)"
+                            self.sessions[sIdx].messages[msgIdx].content = "请求失败：\(detailed)"
                         } else if isTransient {
                             self.sessions[sIdx].messages[msgIdx].content += "\n\n*(网络连接中断，可点下方「重新生成」或发消息让 Agent 继续)*"
                         }
@@ -753,8 +757,14 @@ final class AgentEngine: ObservableObject {
     ) -> [[String: Any]] {
         var inputItems: [[String: Any]] = []
 
-        // Keep recent context window manageable on mobile while preserving tool call pairs
+        // Keep recent context window manageable on mobile while preserving strict tool call/output pairing
         let recentMessages = Array(session.messages.suffix(48))
+
+        // Collect tool call IDs that actually have matching outputs inside this slice
+        let availableOutputIDs: Set<String> = Set(recentMessages.compactMap { msg in
+            msg.role == .tool ? msg.toolCallID : nil
+        })
+        var emittedCallIDs = Set<String>()
 
         for msg in recentMessages {
             switch msg.role {
@@ -789,14 +799,17 @@ final class AgentEngine: ObservableObject {
                 }
 
             case .assistant:
-                if !msg.content.isEmpty {
+                // Skip previous local error banners from polluting API conversation history
+                if !msg.content.isEmpty && !msg.content.hasPrefix("请求失败：") {
                     inputItems.append([
                         "type": "message",
                         "role": "assistant",
                         "content": [["type": "output_text", "text": msg.content]]
                     ])
                 }
-                for tc in msg.toolCalls {
+                // Only emit function_call items whose call_id has a matching function_call_output
+                for tc in msg.toolCalls where availableOutputIDs.contains(tc.id) {
+                    emittedCallIDs.insert(tc.id)
                     inputItems.append([
                         "type": "function_call",
                         "call_id": tc.id,
@@ -806,7 +819,7 @@ final class AgentEngine: ObservableObject {
                 }
 
             case .tool:
-                if let callID = msg.toolCallID {
+                if let callID = msg.toolCallID, emittedCallIDs.contains(callID) {
                     inputItems.append([
                         "type": "function_call_output",
                         "call_id": callID,

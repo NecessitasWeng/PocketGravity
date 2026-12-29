@@ -5,15 +5,24 @@ enum OpenAIClientError: LocalizedError {
     case missingCredentials
     case httpError(Int, String)
     case invalidResponse(String)
+    case emptyStreamResponse(String)
 
     var errorDescription: String? {
         switch self {
-        case .invalidURL(let raw): return "无效的接口地址：\(raw)"
-        case .missingCredentials: return "尚未配置 API Key 或完成 OAuth 授权，请前往「设置」填入。"
+        case .invalidURL(let raw):
+            return "无效的接口地址：\(raw)"
+        case .missingCredentials:
+            return "尚未配置 API Key 或完成 OAuth 授权，请前往「设置」填入。"
         case .httpError(let code, let body):
-            let trimmed = String(body.prefix(400))
-            return "接口请求失败 (HTTP \(code))：\(trimmed)"
-        case .invalidResponse(let msg): return "响应解析失败：\(msg)"
+            let trimmed = String(body.trimmingCharacters(in: .whitespacesAndNewlines).prefix(400))
+            return "接口请求失败 (HTTP \(code))：\(trimmed.isEmpty ? "服务器未返回详细说明" : trimmed)"
+        case .invalidResponse(let msg):
+            return "响应解析失败：\(msg)"
+        case .emptyStreamResponse(let sample):
+            if sample.isEmpty {
+                return "连接已关闭但未收到任何模型输出（可能是中转站提前断流或 SSE 格式不兼容）"
+            }
+            return "未解析到有效输出，末尾原始数据：\(sample)"
         }
     }
 }
@@ -37,6 +46,7 @@ enum LLMStreamEvent {
     case reasoning(String)
     case toolCallDelta(StreamToolCallDelta)
     case toolCallComplete(StreamToolCallComplete)
+    case retrying(attempt: Int, maxAttempts: Int, reason: String)
     case finished
 }
 
@@ -85,9 +95,9 @@ private final class ByteBufferedSSEDelegate: NSObject, URLSessionDataDelegate {
             if lineData.last == 0x0D {
                 lineData = lineData.dropLast()
             }
-            if let line = String(data: Data(lineData), encoding: .utf8) {
-                completedLines.append(line)
-            }
+            let line = String(data: Data(lineData), encoding: .utf8)
+                ?? String(decoding: Data(lineData), as: UTF8.self)
+            completedLines.append(line)
             lineBuffer.removeSubrange(lineBuffer.startIndex...newlineIndex)
         }
         lock.unlock()
@@ -122,17 +132,71 @@ private final class ByteBufferedSSEDelegate: NSObject, URLSessionDataDelegate {
             return
         }
 
-        if !remaining.isEmpty, let tail = String(data: remaining, encoding: .utf8), !tail.isEmpty {
-            continuation.yield(tail)
+        if !remaining.isEmpty {
+            let tail = String(data: remaining, encoding: .utf8) ?? String(decoding: remaining, as: UTF8.self)
+            if !tail.isEmpty {
+                continuation.yield(tail)
+            }
         }
 
         continuation.finish()
     }
 }
 
-/// OpenAI Responses API (`/v1/responses`) native streaming & tool-calling client.
+private final class StreamAttemptState {
+    var emittedOutput = false
+}
+
+/// OpenAI Responses API (`/v1/responses`) native streaming & tool-calling client
+/// with RFC-compliant SSE framing, anti-compression headers, and automatic pre-first-token retry.
 final class OpenAIClient {
     static let shared = OpenAIClient()
+
+    /// Transport-level headers that must not be manually overridden on iOS HTTP/2 URLSession.
+    static let forbiddenCustomHeaders: Set<String> = [
+        "host",
+        "connection",
+        "content-length",
+        "transfer-encoding",
+        "keep-alive",
+        "upgrade",
+        "proxy-connection",
+        "te"
+    ]
+
+    static func sanitizeHeaderName(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func isForbiddenHeaderName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.isEmpty || lower.hasPrefix(":") || forbiddenCustomHeaders.contains(lower)
+    }
+
+    private func makeSessionConfiguration(timeoutRequest: TimeInterval = 300, timeoutResource: TimeInterval = 900) -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeoutRequest
+        config.timeoutIntervalForResource = timeoutResource
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = true
+        config.allowsCellularAccess = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
+        config.httpShouldUsePipelining = false
+        config.urlCache = nil
+        return config
+    }
+
+    private func applyCustomHeaders(from profile: ProviderProfile, to request: inout URLRequest) {
+        for (rawKey, rawVal) in profile.customHeaders {
+            let key = Self.sanitizeHeaderName(rawKey)
+            let val = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !Self.isForbiddenHeaderName(key), !val.isEmpty else { continue }
+            request.setValue(val, forHTTPHeaderField: key)
+        }
+    }
 
     func streamResponse(
         profile: ProviderProfile,
@@ -199,27 +263,63 @@ final class OpenAIClient {
 
                     var request = URLRequest(url: url)
                     request.httpMethod = "POST"
-                    request.timeoutInterval = 180
+                    request.timeoutInterval = 300
                     request.cachePolicy = .reloadIgnoringLocalCacheData
                     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     if profile.streamEnabled {
                         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                        // Critical for iOS 15 SSE: prevent proxies/CDNs from gzip/brotli buffering chunks
+                        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
                     } else {
                         request.setValue("application/json", forHTTPHeaderField: "Accept")
                     }
                     if !bearer.isEmpty {
                         request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
                     }
-                    for (header, value) in profile.customHeaders where !header.isEmpty {
-                        request.setValue(value, forHTTPHeaderField: header)
-                    }
+                    applyCustomHeaders(from: profile, to: &request)
                     request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-                    if profile.streamEnabled {
-                        try await performStreamingRequest(request: request, continuation: continuation)
-                    } else {
-                        try await performNonStreamingRequest(request: request, continuation: continuation)
+                    // Pre-first-token automatic retry for flaky mobile proxies, SSE drops & transient 429/5xx
+                    let maxAttempts = 3
+                    var attempt = 1
+                    while true {
+                        try Task.checkCancellation()
+                        let attemptState = StreamAttemptState()
+
+                        do {
+                            if profile.streamEnabled {
+                                try await performStreamingRequest(
+                                    request: request,
+                                    continuation: continuation,
+                                    state: attemptState
+                                )
+                            } else {
+                                try await performNonStreamingRequest(
+                                    request: request,
+                                    continuation: continuation,
+                                    state: attemptState
+                                )
+                            }
+                            break
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            let canRetry = !attemptState.emittedOutput
+                                && attempt < maxAttempts
+                                && Self.isRetryableError(error)
+                            if canRetry {
+                                attempt += 1
+                                let brief = Self.briefReason(for: error)
+                                continuation.yield(.retrying(attempt: attempt, maxAttempts: maxAttempts, reason: brief))
+                                let delaySec = UInt64(attempt == 2 ? 1 : 2)
+                                try await Task.sleep(nanoseconds: delaySec * 1_000_000_000)
+                                continue
+                            }
+                            throw error
+                        }
                     }
+
                     continuation.yield(.finished)
                     continuation.finish()
                 } catch {
@@ -233,22 +333,15 @@ final class OpenAIClient {
         }
     }
 
-    // MARK: - Responses API SSE Stream Parser
+    // MARK: - Responses API RFC-Compliant SSE Stream Parser
 
     private func performStreamingRequest(
         request: URLRequest,
-        continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
+        continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation,
+        state: StreamAttemptState
     ) async throws {
         let lineStream = AsyncThrowingStream<String, Error> { lineContinuation in
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 180
-            config.timeoutIntervalForResource = 600
-            config.requestCachePolicy = .reloadIgnoringLocalCacheData
-            config.waitsForConnectivity = true
-            config.allowsCellularAccess = true
-            config.allowsExpensiveNetworkAccess = true
-            config.allowsConstrainedNetworkAccess = true
-
+            let config = makeSessionConfiguration(timeoutRequest: 300, timeoutResource: 900)
             let delegate = ByteBufferedSSEDelegate(continuation: lineContinuation)
             let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
             let dataTask = session.dataTask(with: request)
@@ -261,60 +354,79 @@ final class OpenAIClient {
         }
 
         var currentEventName: String = ""
+        var pendingDataLines: [String] = []
         var itemIDToIndex: [String: Int] = [:]
+        var itemIDToCallMeta: [String: (callID: String, name: String)] = [:]
         var nextFallbackIndex: Int = 0
         var receivedAnyText = false
+        var receivedAnyReasoning = false
         var receivedAnyToolCall = false
+        var lastRawSnippet = ""
+        var sawStreamDone = false
 
-        for try await rawLine in lineStream {
-            try Task.checkCancellation()
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty || trimmed.hasPrefix(":") {
-                continue
+        func processEventPayload(_ payloadString: String, eventName: String) throws {
+            let trimmedPayload = payloadString.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPayload.isEmpty else { return }
+            lastRawSnippet = String(trimmedPayload.prefix(240))
+
+            if trimmedPayload == "[DONE]" {
+                sawStreamDone = true
+                return
             }
 
-            if trimmed.hasPrefix("event:") {
-                currentEventName = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespaces)
-                continue
-            }
-
-            let payloadString: String
-            if trimmed.hasPrefix("data:") {
-                payloadString = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-            } else if trimmed.hasPrefix("{") {
-                payloadString = trimmed
-            } else {
-                continue
-            }
-
-            if payloadString == "[DONE]" {
-                break
-            }
-
-            guard let jsonData = payloadString.data(using: .utf8),
+            guard let jsonData = trimmedPayload.data(using: .utf8),
                   let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
-                continue
+                return
             }
 
             if let errObj = json["error"] as? [String: Any] {
-                let msg = (errObj["message"] as? String) ?? payloadString
-                throw OpenAIClientError.httpError(400, msg)
+                let msg = (errObj["message"] as? String) ?? trimmedPayload
+                let code = (errObj["code"] as? Int) ?? 400
+                throw OpenAIClientError.httpError(code, msg)
             }
 
-            let eventType = (json["type"] as? String) ?? currentEventName
+            let eventType = (json["type"] as? String) ?? eventName
 
             switch eventType {
             case "response.output_text.delta":
                 if let delta = json["delta"] as? String, !delta.isEmpty {
                     receivedAnyText = true
+                    state.emittedOutput = true
                     continuation.yield(.content(delta))
+                }
+
+            case "response.output_text.done":
+                // Only emit if no incremental deltas were received (avoids duplicate text!)
+                if !receivedAnyText, let fullText = json["text"] as? String, !fullText.isEmpty {
+                    receivedAnyText = true
+                    state.emittedOutput = true
+                    continuation.yield(.content(fullText))
+                }
+
+            case "response.content_part.done":
+                if !receivedAnyText,
+                   let part = json["part"] as? [String: Any],
+                   let text = part["text"] as? String, !text.isEmpty {
+                    receivedAnyText = true
+                    state.emittedOutput = true
+                    continuation.yield(.content(text))
                 }
 
             case "response.reasoning_summary_text.delta",
                  "response.reasoning_text.delta",
                  "response.reasoning.delta":
                 if let delta = json["delta"] as? String, !delta.isEmpty {
+                    receivedAnyReasoning = true
+                    state.emittedOutput = true
                     continuation.yield(.reasoning(delta))
+                }
+
+            case "response.reasoning_summary_text.done",
+                 "response.reasoning_text.done":
+                if !receivedAnyReasoning, let fullText = json["text"] as? String, !fullText.isEmpty {
+                    receivedAnyReasoning = true
+                    state.emittedOutput = true
+                    continuation.yield(.reasoning(fullText))
                 }
 
             case "response.output_item.added":
@@ -323,20 +435,23 @@ final class OpenAIClient {
                     let outputIdx = (json["output_index"] as? Int) ?? nextFallbackIndex
                     nextFallbackIndex = max(nextFallbackIndex, outputIdx + 1)
 
-                    if let itemID = item["id"] as? String, !itemID.isEmpty {
-                        itemIDToIndex[itemID] = outputIdx
-                    }
                     let callID = (item["call_id"] as? String)
                         ?? (item["id"] as? String)
                         ?? "call_\(UUID().uuidString.prefix(8))"
-                    let name = item["name"] as? String
+                    let name = (item["name"] as? String) ?? ""
                     let initialArgs = item["arguments"] as? String
 
+                    if let itemID = item["id"] as? String, !itemID.isEmpty {
+                        itemIDToIndex[itemID] = outputIdx
+                        itemIDToCallMeta[itemID] = (callID: callID, name: name)
+                    }
+
                     receivedAnyToolCall = true
+                    state.emittedOutput = true
                     continuation.yield(.toolCallDelta(StreamToolCallDelta(
                         index: outputIdx,
                         id: callID,
-                        name: name,
+                        name: name.isEmpty ? nil : name,
                         argumentsChunk: (initialArgs?.isEmpty == false) ? initialArgs : nil
                     )))
                 }
@@ -356,6 +471,7 @@ final class OpenAIClient {
                 }
                 if let delta = json["delta"] as? String, !delta.isEmpty {
                     receivedAnyToolCall = true
+                    state.emittedOutput = true
                     continuation.yield(.toolCallDelta(StreamToolCallDelta(
                         index: outputIdx,
                         id: nil,
@@ -364,12 +480,37 @@ final class OpenAIClient {
                     )))
                 }
 
+            case "response.function_call_arguments.done":
+                let itemID = json["item_id"] as? String
+                let outputIdx: Int
+                if let idx = json["output_index"] as? Int {
+                    outputIdx = idx
+                } else if let iid = itemID, let mapped = itemIDToIndex[iid] {
+                    outputIdx = mapped
+                } else {
+                    outputIdx = max(0, nextFallbackIndex - 1)
+                }
+                let meta = itemID.flatMap { itemIDToCallMeta[$0] }
+                let callID = (json["call_id"] as? String) ?? meta?.callID ?? itemID ?? "call_\(UUID().uuidString.prefix(8))"
+                let name = (json["name"] as? String) ?? meta?.name ?? ""
+                let args = (json["arguments"] as? String) ?? "{}"
+                if !name.isEmpty {
+                    receivedAnyToolCall = true
+                    state.emittedOutput = true
+                    continuation.yield(.toolCallComplete(StreamToolCallComplete(
+                        index: outputIdx,
+                        id: callID,
+                        name: name,
+                        fullArguments: args
+                    )))
+                }
+
             case "response.output_item.delta":
-                // Handle alternate Responses relay delta envelopes
                 if let deltaObj = json["delta"] as? [String: Any] {
                     let outputIdx = (json["output_index"] as? Int) ?? max(0, nextFallbackIndex - 1)
                     if let argsDelta = deltaObj["arguments"] as? String, !argsDelta.isEmpty {
                         receivedAnyToolCall = true
+                        state.emittedOutput = true
                         continuation.yield(.toolCallDelta(StreamToolCallDelta(
                             index: outputIdx,
                             id: nil,
@@ -378,35 +519,49 @@ final class OpenAIClient {
                         )))
                     } else if let textDelta = deltaObj["text"] as? String, !textDelta.isEmpty {
                         receivedAnyText = true
+                        state.emittedOutput = true
                         continuation.yield(.content(textDelta))
                     }
                 }
 
             case "response.output_item.done":
-                if let item = json["item"] as? [String: Any],
-                   (item["type"] as? String) == "function_call" {
-                    let outputIdx: Int
-                    if let idx = json["output_index"] as? Int {
-                        outputIdx = idx
-                    } else if let iid = item["id"] as? String, let mapped = itemIDToIndex[iid] {
-                        outputIdx = mapped
-                    } else {
-                        outputIdx = nextFallbackIndex
-                        nextFallbackIndex += 1
-                    }
-                    let callID = (item["call_id"] as? String)
-                        ?? (item["id"] as? String)
-                        ?? "call_\(UUID().uuidString.prefix(8))"
-                    let name = (item["name"] as? String) ?? ""
-                    let args = (item["arguments"] as? String) ?? "{}"
-                    if !name.isEmpty {
-                        receivedAnyToolCall = true
-                        continuation.yield(.toolCallComplete(StreamToolCallComplete(
-                            index: outputIdx,
-                            id: callID,
-                            name: name,
-                            fullArguments: args
-                        )))
+                if let item = json["item"] as? [String: Any] {
+                    let itemType = (item["type"] as? String) ?? ""
+                    if itemType == "function_call" {
+                        let outputIdx: Int
+                        if let idx = json["output_index"] as? Int {
+                            outputIdx = idx
+                        } else if let iid = item["id"] as? String, let mapped = itemIDToIndex[iid] {
+                            outputIdx = mapped
+                        } else {
+                            outputIdx = nextFallbackIndex
+                            nextFallbackIndex += 1
+                        }
+                        let callID = (item["call_id"] as? String)
+                            ?? (item["id"] as? String)
+                            ?? "call_\(UUID().uuidString.prefix(8))"
+                        let name = (item["name"] as? String) ?? ""
+                        let args = (item["arguments"] as? String) ?? "{}"
+                        if !name.isEmpty {
+                            receivedAnyToolCall = true
+                            state.emittedOutput = true
+                            continuation.yield(.toolCallComplete(StreamToolCallComplete(
+                                index: outputIdx,
+                                id: callID,
+                                name: name,
+                                fullArguments: args
+                            )))
+                        }
+                    } else if itemType == "message" && !receivedAnyText {
+                        if let contentArr = item["content"] as? [[String: Any]] {
+                            for part in contentArr {
+                                if let text = part["text"] as? String, !text.isEmpty {
+                                    receivedAnyText = true
+                                    state.emittedOutput = true
+                                    continuation.yield(.content(text))
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -416,25 +571,102 @@ final class OpenAIClient {
                    let msg = err["message"] as? String {
                     throw OpenAIClientError.httpError(400, msg)
                 }
-                throw OpenAIClientError.httpError(400, "Responses 请求失败：\(payloadString)")
+                throw OpenAIClientError.httpError(400, "Responses 请求失败：\(trimmedPayload)")
 
             case "error":
-                let msg = (json["message"] as? String) ?? payloadString
+                let nestedMsg = (json["error"] as? [String: Any])?["message"] as? String
+                let msg = nestedMsg ?? (json["message"] as? String) ?? trimmedPayload
                 throw OpenAIClientError.httpError(400, msg)
 
             case "response.completed", "response.incomplete":
-                // Fallback if a relay skipped delta events and only returned the completed response object
                 if !receivedAnyText && !receivedAnyToolCall,
                    let resp = json["response"] as? [String: Any] {
-                    emitEventsFromResponseObject(resp, to: continuation)
+                    let emitted = emitEventsFromResponseObject(resp, to: continuation)
+                    if emitted.text { receivedAnyText = true; state.emittedOutput = true }
+                    if emitted.reasoning { receivedAnyReasoning = true; state.emittedOutput = true }
+                    if emitted.toolCall { receivedAnyToolCall = true; state.emittedOutput = true }
                 }
 
             default:
                 // Fallback if server returned a full non-streamed Responses JSON directly
                 if json["output"] != nil && !receivedAnyText && !receivedAnyToolCall {
-                    emitEventsFromResponseObject(json, to: continuation)
+                    let emitted = emitEventsFromResponseObject(json, to: continuation)
+                    if emitted.text { receivedAnyText = true; state.emittedOutput = true }
+                    if emitted.reasoning { receivedAnyReasoning = true; state.emittedOutput = true }
+                    if emitted.toolCall { receivedAnyToolCall = true; state.emittedOutput = true }
                 }
             }
+        }
+
+        func flushPendingEvent() throws {
+            guard !pendingDataLines.isEmpty else {
+                currentEventName = ""
+                return
+            }
+            let combined = pendingDataLines.joined(separator: "\n")
+            let evName = currentEventName
+            pendingDataLines.removeAll()
+            currentEventName = ""
+            try processEventPayload(combined, eventName: evName)
+        }
+
+        for try await rawLine in lineStream {
+            try Task.checkCancellation()
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Blank line dispatches accumulated SSE event per RFC and resets event name
+            if trimmed.isEmpty {
+                try flushPendingEvent()
+                if sawStreamDone { break }
+                continue
+            }
+
+            // SSE comment/heartbeat line (e.g., ": keep-alive")
+            if trimmed.hasPrefix(":") {
+                continue
+            }
+
+            if trimmed.hasPrefix("event:") {
+                if !pendingDataLines.isEmpty {
+                    try flushPendingEvent()
+                    if sawStreamDone { break }
+                }
+                currentEventName = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                continue
+            }
+
+            if trimmed.hasPrefix("data:") {
+                let dataPart = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                // If this single line is already a complete JSON object or [DONE], process immediately for lowest latency
+                if dataPart == "[DONE]" {
+                    try flushPendingEvent()
+                    sawStreamDone = true
+                    break
+                }
+                if pendingDataLines.isEmpty && dataPart.hasPrefix("{") && dataPart.hasSuffix("}"),
+                   let d = dataPart.data(using: .utf8),
+                   (try? JSONSerialization.jsonObject(with: d)) != nil {
+                    let evName = currentEventName
+                    currentEventName = ""
+                    try processEventPayload(dataPart, eventName: evName)
+                } else {
+                    pendingDataLines.append(dataPart)
+                }
+                continue
+            }
+
+            // Non-SSE fallback (e.g., proxy returned raw JSON without "data:" prefix)
+            if trimmed.hasPrefix("{") {
+                try processEventPayload(trimmed, eventName: currentEventName)
+            }
+        }
+
+        // Flush any remaining buffered SSE lines on stream EOF
+        try flushPendingEvent()
+
+        let emittedAnything = receivedAnyText || receivedAnyReasoning || receivedAnyToolCall
+        if !emittedAnything {
+            throw OpenAIClientError.emptyStreamResponse(lastRawSnippet)
         }
     }
 
@@ -442,16 +674,10 @@ final class OpenAIClient {
 
     private func performNonStreamingRequest(
         request: URLRequest,
-        continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
+        continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation,
+        state: StreamAttemptState
     ) async throws {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 180
-        config.timeoutIntervalForResource = 600
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.waitsForConnectivity = true
-        config.allowsCellularAccess = true
-        config.allowsExpensiveNetworkAccess = true
-        config.allowsConstrainedNetworkAccess = true
+        let config = makeSessionConfiguration(timeoutRequest: 300, timeoutResource: 900)
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
 
@@ -470,14 +696,24 @@ final class OpenAIClient {
         if let err = json["error"] as? [String: Any], let msg = err["message"] as? String {
             throw OpenAIClientError.httpError(400, msg)
         }
-        emitEventsFromResponseObject(json, to: continuation)
+        let emitted = emitEventsFromResponseObject(json, to: continuation)
+        let any = emitted.text || emitted.reasoning || emitted.toolCall
+        if !any {
+            let preview = String((String(data: data, encoding: .utf8) ?? "").prefix(240))
+            throw OpenAIClientError.emptyStreamResponse(preview)
+        }
+        state.emittedOutput = true
     }
 
+    @discardableResult
     private func emitEventsFromResponseObject(
         _ resp: [String: Any],
         to continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
-    ) {
+    ) -> (text: Bool, reasoning: Bool, toolCall: Bool) {
         var emittedText = false
+        var emittedReasoning = false
+        var emittedToolCall = false
+
         if let outputItems = resp["output"] as? [[String: Any]] {
             for (idx, item) in outputItems.enumerated() {
                 let itemType = (item["type"] as? String) ?? ""
@@ -498,12 +734,14 @@ final class OpenAIClient {
                     if let summaryArr = item["summary"] as? [[String: Any]] {
                         for part in summaryArr {
                             if let text = part["text"] as? String, !text.isEmpty {
+                                emittedReasoning = true
                                 continuation.yield(.reasoning(text))
                             }
                         }
                     } else if let contentArr = item["content"] as? [[String: Any]] {
                         for part in contentArr {
                             if let text = part["text"] as? String, !text.isEmpty {
+                                emittedReasoning = true
                                 continuation.yield(.reasoning(text))
                             }
                         }
@@ -516,6 +754,7 @@ final class OpenAIClient {
                     let name = (item["name"] as? String) ?? ""
                     let args = (item["arguments"] as? String) ?? "{}"
                     if !name.isEmpty {
+                        emittedToolCall = true
                         continuation.yield(.toolCallComplete(StreamToolCallComplete(
                             index: idx,
                             id: callID,
@@ -531,11 +770,28 @@ final class OpenAIClient {
         }
 
         if !emittedText, let outputText = resp["output_text"] as? String, !outputText.isEmpty {
+            emittedText = true
             continuation.yield(.content(outputText))
         }
+
+        return (emittedText, emittedReasoning, emittedToolCall)
     }
 
-    // MARK: - Transient Network Drop Detection
+    // MARK: - Retry & Error Classification
+
+    static func isRetryableError(_ error: Error) -> Bool {
+        if let clientErr = error as? OpenAIClientError {
+            switch clientErr {
+            case .httpError(let code, _):
+                return code == 408 || code == 429 || (500...599).contains(code)
+            case .emptyStreamResponse:
+                return true
+            default:
+                return false
+            }
+        }
+        return isTransientNetworkInterruption(error)
+    }
 
     static func isTransientNetworkInterruption(_ error: Error) -> Bool {
         let nsErr = error as NSError
@@ -545,18 +801,41 @@ final class OpenAIClient {
                 NSURLErrorNotConnectedToInternet,  // -1009
                 NSURLErrorTimedOut,                // -1001
                 NSURLErrorCannotConnectToHost,     // -1004
+                NSURLErrorCannotFindHost,          // -1003
+                NSURLErrorDNSLookupFailed,         // -1006
+                NSURLErrorSecureConnectionFailed,  // -1200 (intermittent proxy/TLS reset)
                 NSURLErrorDataNotAllowed           // -1020
             ]
             if codes.contains(nsErr.code) { return true }
         }
         if nsErr.domain == NSPOSIXErrorDomain {
-            // 53 = ECONNABORTED (iOS background suspension), 54 = ECONNRESET, 57 = ENOTCONN
-            if nsErr.code == 53 || nsErr.code == 54 || nsErr.code == 57 { return true }
+            // 53 = ECONNABORTED, 54 = ECONNRESET, 57 = ENOTCONN, 60 = ETIMEDOUT
+            if nsErr.code == 53 || nsErr.code == 54 || nsErr.code == 57 || nsErr.code == 60 { return true }
         }
         if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? Error {
             return isTransientNetworkInterruption(underlying)
         }
         return false
+    }
+
+    static func briefReason(for error: Error) -> String {
+        if let clientErr = error as? OpenAIClientError {
+            switch clientErr {
+            case .httpError(let code, _): return "HTTP \(code)"
+            case .emptyStreamResponse: return "空流响应"
+            default: return "接口异常"
+            }
+        }
+        let nsErr = error as NSError
+        return "\(nsErr.domain) (\(nsErr.code))"
+    }
+
+    static func detailedErrorDescription(_ error: Error) -> String {
+        if let clientErr = error as? OpenAIClientError {
+            return clientErr.localizedDescription
+        }
+        let nsErr = error as NSError
+        return "\(error.localizedDescription) [\(nsErr.domain): \(nsErr.code)]"
     }
 
     // MARK: - Models Discovery & Health Check
@@ -570,15 +849,18 @@ final class OpenAIClient {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 30
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if !bearer.isEmpty {
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
         }
-        for (header, value) in profile.customHeaders where !header.isEmpty {
-            request.setValue(value, forHTTPHeaderField: header)
-        }
+        applyCustomHeaders(from: profile, to: &request)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let config = makeSessionConfiguration(timeoutRequest: 30, timeoutResource: 60)
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw OpenAIClientError.invalidResponse("无响应")
         }
