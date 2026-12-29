@@ -53,6 +53,8 @@ targets:
       - sdk: PhotosUI.framework
       - sdk: Combine.framework
       - sdk: UniformTypeIdentifiers.framework
+      - sdk: AVFoundation.framework
+      - sdk: UserNotifications.framework
 
 schemes:
   PocketGravity:

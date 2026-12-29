@@ -21,6 +21,8 @@ final class AgentEngine: ObservableObject {
 
     private var runTask: Task<Void, Never>?
     private var approvalContinuation: CheckedContinuation<Bool, Never>?
+    private var cancellables = Set<AnyCancellable>()
+    private var pendingForegroundResumeSessionID: UUID?
 
     init() {
         let loadedSettings = StorageService.shared.loadSettings()
@@ -47,6 +49,22 @@ final class AgentEngine: ObservableObject {
         StorageService.shared.saveProfiles(loadedProfiles)
         StorageService.shared.saveSettings(finalSettings)
         refreshWorkspaceData()
+
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.handleDidBecomeActive()
+            }
+            .store(in: &cancellables)
+    }
+
+    private func handleDidBecomeActive() {
+        guard !isRunning, let resumeID = pendingForegroundResumeSessionID else { return }
+        pendingForegroundResumeSessionID = nil
+        if activeSessionID == resumeID {
+            bannerError = nil
+            startAgentLoop()
+        }
     }
 
     // MARK: - Computed Properties
@@ -291,6 +309,11 @@ final class AgentEngine: ObservableObject {
             argumentsPretty: pretty
         )
         triggerHaptic(.medium)
+        BackgroundExecutionManager.shared.notifyIfInBackground(
+            title: "PocketGravity 等待确认",
+            body: "Agent 请求执行：\(displayTitle)",
+            enabled: settings.notifyOnBackgroundComplete
+        )
         return await withCheckedContinuation { continuation in
             self.approvalContinuation = continuation
         }
@@ -331,6 +354,7 @@ final class AgentEngine: ObservableObject {
     }
 
     func stopGenerating() {
+        pendingForegroundResumeSessionID = nil
         runTask?.cancel()
         runTask = nil
         if let cont = approvalContinuation {
@@ -340,6 +364,7 @@ final class AgentEngine: ObservableObject {
         }
         isRunning = false
         liveFocusText = ""
+        BackgroundExecutionManager.shared.endExecution()
         finalizeStreamingFlags()
     }
 
@@ -349,14 +374,20 @@ final class AgentEngine: ObservableObject {
         let currentSettings = settings
         let currentSkills = skills
 
+        pendingForegroundResumeSessionID = nil
         isRunning = true
         liveFocusText = "正在思考与规划..."
+        BackgroundExecutionManager.shared.beginExecution(keepAliveAudio: currentSettings.keepAliveInBackground)
+        if currentSettings.notifyOnBackgroundComplete {
+            BackgroundExecutionManager.shared.requestNotificationPermissionIfNeeded()
+        }
 
         runTask = Task { [weak self] in
             guard let self = self else { return }
             defer {
                 self.isRunning = false
                 self.liveFocusText = ""
+                BackgroundExecutionManager.shared.endExecution()
                 self.finalizeStreamingFlags()
                 self.persistSessions()
                 self.refreshWorkspaceData()
@@ -470,12 +501,29 @@ final class AgentEngine: ObservableObject {
                 } catch is CancellationError {
                     break
                 } catch {
+                    let isTransient = OpenAIClient.isTransientNetworkInterruption(error)
+                    let inBg = BackgroundExecutionManager.shared.isInBackground
+                    let noOutputYet = rawContentAccumulator.isEmpty && explicitReasoningAccumulator.isEmpty && toolBuilders.isEmpty
+
+                    if isTransient && inBg && noOutputYet {
+                        // Drop empty placeholder and auto-resume cleanly as soon as user returns to foreground
+                        if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionID }),
+                           msgIdx < self.sessions[sIdx].messages.count {
+                            self.sessions[sIdx].messages.remove(at: msgIdx)
+                        }
+                        self.pendingForegroundResumeSessionID = sessionID
+                        self.bannerError = "后台期间网络闪断，切回前台将自动续连重试..."
+                        break
+                    }
+
                     self.bannerError = error.localizedDescription
                     if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionID }),
                        msgIdx < self.sessions[sIdx].messages.count {
                         self.sessions[sIdx].messages[msgIdx].isStreaming = false
                         if self.sessions[sIdx].messages[msgIdx].content.isEmpty {
                             self.sessions[sIdx].messages[msgIdx].content = "请求失败：\(error.localizedDescription)"
+                        } else if isTransient {
+                            self.sessions[sIdx].messages[msgIdx].content += "\n\n*(网络连接中断，可点下方「重新生成」或发消息让 Agent 继续)*"
                         }
                     }
                     break
@@ -494,7 +542,15 @@ final class AgentEngine: ObservableObject {
                 }
 
                 if orderedCalls.isEmpty || Task.isCancelled {
-                    self.triggerHaptic(.light)
+                    if !Task.isCancelled {
+                        self.triggerHaptic(.light)
+                        let preview = self.sessions[sIdx].messages[msgIdx].content.trimmingCharacters(in: .whitespacesAndNewlines)
+                        BackgroundExecutionManager.shared.notifyIfInBackground(
+                            title: "PocketGravity 已完成回答",
+                            body: preview.isEmpty ? "Agent 任务已执行完毕，点击查看结果。" : preview,
+                            enabled: currentSettings.notifyOnBackgroundComplete
+                        )
+                    }
                     break
                 }
 

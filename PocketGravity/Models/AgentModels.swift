@@ -278,6 +278,37 @@ struct AppSettings: Codable, Equatable {
     var clipboardToolEnabled: Bool = true
     var shortcutsToolEnabled: Bool = true
     var hapticsEnabled: Bool = true
+    var keepAliveInBackground: Bool = true
+    var notifyOnBackgroundComplete: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case activeProfileID, searchEngine, searxngURL, maxAgentSteps
+        case approvalPolicy, systemPromptOverride
+        case webToolsEnabled, workspaceToolsEnabled, jsSandboxEnabled
+        case memoryEnabled, clipboardToolEnabled, shortcutsToolEnabled
+        case hapticsEnabled, keepAliveInBackground, notifyOnBackgroundComplete
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.activeProfileID = try c.decodeIfPresent(UUID.self, forKey: .activeProfileID)
+        self.searchEngine = try c.decodeIfPresent(SearchEngineKind.self, forKey: .searchEngine) ?? .bingRSS
+        self.searxngURL = try c.decodeIfPresent(String.self, forKey: .searxngURL) ?? ""
+        self.maxAgentSteps = try c.decodeIfPresent(Int.self, forKey: .maxAgentSteps) ?? 12
+        self.approvalPolicy = try c.decodeIfPresent(ApprovalPolicy.self, forKey: .approvalPolicy) ?? .autoExecute
+        self.systemPromptOverride = try c.decodeIfPresent(String.self, forKey: .systemPromptOverride) ?? ""
+        self.webToolsEnabled = try c.decodeIfPresent(Bool.self, forKey: .webToolsEnabled) ?? true
+        self.workspaceToolsEnabled = try c.decodeIfPresent(Bool.self, forKey: .workspaceToolsEnabled) ?? true
+        self.jsSandboxEnabled = try c.decodeIfPresent(Bool.self, forKey: .jsSandboxEnabled) ?? true
+        self.memoryEnabled = try c.decodeIfPresent(Bool.self, forKey: .memoryEnabled) ?? true
+        self.clipboardToolEnabled = try c.decodeIfPresent(Bool.self, forKey: .clipboardToolEnabled) ?? true
+        self.shortcutsToolEnabled = try c.decodeIfPresent(Bool.self, forKey: .shortcutsToolEnabled) ?? true
+        self.hapticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? true
+        self.keepAliveInBackground = try c.decodeIfPresent(Bool.self, forKey: .keepAliveInBackground) ?? true
+        self.notifyOnBackgroundComplete = try c.decodeIfPresent(Bool.self, forKey: .notifyOnBackgroundComplete) ?? true
+    }
 }
 
 struct PendingToolApproval: Identifiable {

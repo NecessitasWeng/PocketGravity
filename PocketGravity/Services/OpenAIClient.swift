@@ -244,6 +244,10 @@ final class OpenAIClient {
             config.timeoutIntervalForRequest = 180
             config.timeoutIntervalForResource = 600
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config.waitsForConnectivity = true
+            config.allowsCellularAccess = true
+            config.allowsExpensiveNetworkAccess = true
+            config.allowsConstrainedNetworkAccess = true
 
             let delegate = ByteBufferedSSEDelegate(continuation: lineContinuation)
             let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
@@ -440,7 +444,18 @@ final class OpenAIClient {
         request: URLRequest,
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
     ) async throws {
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 180
+        config.timeoutIntervalForResource = 600
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = true
+        config.allowsCellularAccess = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw OpenAIClientError.invalidResponse("无有效 HTTP 响应")
         }
@@ -518,6 +533,30 @@ final class OpenAIClient {
         if !emittedText, let outputText = resp["output_text"] as? String, !outputText.isEmpty {
             continuation.yield(.content(outputText))
         }
+    }
+
+    // MARK: - Transient Network Drop Detection
+
+    static func isTransientNetworkInterruption(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain {
+            let codes: Set<Int> = [
+                NSURLErrorNetworkConnectionLost,   // -1005
+                NSURLErrorNotConnectedToInternet,  // -1009
+                NSURLErrorTimedOut,                // -1001
+                NSURLErrorCannotConnectToHost,     // -1004
+                NSURLErrorDataNotAllowed           // -1020
+            ]
+            if codes.contains(nsErr.code) { return true }
+        }
+        if nsErr.domain == NSPOSIXErrorDomain {
+            // 53 = ECONNABORTED (iOS background suspension), 54 = ECONNRESET, 57 = ENOTCONN
+            if nsErr.code == 53 || nsErr.code == 54 || nsErr.code == 57 { return true }
+        }
+        if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isTransientNetworkInterruption(underlying)
+        }
+        return false
     }
 
     // MARK: - Models Discovery & Health Check

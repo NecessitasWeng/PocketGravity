@@ -109,7 +109,21 @@ struct SettingsView: View {
                 }
 
                 // Agent Autonomy & Tools
-                Section(header: Text("Agent 执行与安全策略")) {
+                Section(
+                    header: Text("Agent 执行与后台保活"),
+                    footer: Text("「后台持续运行」仅在 Agent 正在思考或流式回复期间启用 0 音量混音保活（不打断音乐/视频），回答结束后立即释放，避免切后台或锁屏导致网络中断。")
+                ) {
+                    Toggle("后台持续运行（防切后台断网）", isOn: $engine.settings.keepAliveInBackground)
+                        .onChange(of: engine.settings.keepAliveInBackground) { _ in engine.saveSettings() }
+
+                    Toggle("后台完成时发送系统通知", isOn: $engine.settings.notifyOnBackgroundComplete)
+                        .onChange(of: engine.settings.notifyOnBackgroundComplete) { enabled in
+                            engine.saveSettings()
+                            if enabled {
+                                BackgroundExecutionManager.shared.requestNotificationPermissionIfNeeded()
+                            }
+                        }
+
                     Picker("工具审批策略", selection: $engine.settings.approvalPolicy) {
                         ForEach(ApprovalPolicy.allCases) { policy in
                             Text(policy.displayName).tag(policy)
