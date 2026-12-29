@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Compact, iOS 15-compatible unified diff preview with red/green semantic line tinting.
+/// Compact, iOS 15-compatible unified diff preview with Kettu-style sunken neutral surface
+/// and crisp GitHub-style red/green line tinting.
 struct DiffPreviewView: View {
     let diffText: String
     var summary: String? = nil
@@ -42,22 +43,20 @@ struct DiffPreviewView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "doc.text.magnifyingglass")
                         .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(PGTheme.accentCyan)
+                        .foregroundColor(PGTheme.tertiaryText)
                     Text("变更预览")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundColor(PGTheme.secondaryText)
                     Spacer()
-                    Text(summary)
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(PGTheme.accentEmerald)
+                    diffSummaryText(summary)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(PGTheme.elevatedSurface)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(PGTheme.codeHeaderBackground)
                 .overlay(
                     Rectangle()
                         .fill(PGTheme.subtleBorder)
-                        .frame(height: 1),
+                        .frame(height: 0.6),
                     alignment: .bottom
                 )
             }
@@ -66,37 +65,52 @@ struct DiffPreviewView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     ForEach(parsedLines) { line in
                         Text(line.text.isEmpty ? " " : line.text)
-                            .font(.system(size: 11, design: .monospaced))
+                            .font(.system(size: 11.5, design: .monospaced))
                             .foregroundColor(textColor(for: line.kind))
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 1.5)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 2)
                             .background(backgroundColor(for: line.kind))
                     }
                 }
-                .padding(.vertical, 4)
+                .padding(.vertical, 5)
                 .textSelection(.enabled)
             }
             .frame(maxHeight: maxHeight)
             .background(PGTheme.codeBackground)
         }
-        .cornerRadius(8)
+        .cornerRadius(12)
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(PGTheme.subtleBorder, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(PGTheme.subtleBorder, lineWidth: 0.7)
         )
+    }
+
+    @ViewBuilder
+    private func diffSummaryText(_ summary: String) -> some View {
+        let parts = summary.split(separator: " ").map(String.init)
+        HStack(spacing: 5) {
+            ForEach(parts, id: \.self) { part in
+                Text(part)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(
+                        part.hasPrefix("+") ? PGTheme.accentEmerald
+                        : (part.hasPrefix("-") ? PGTheme.dangerStrong : PGTheme.secondaryText)
+                    )
+            }
+        }
     }
 
     private func textColor(for kind: DiffLineKind) -> Color {
         switch kind {
         case .header:
-            return PGTheme.accentIndigo
+            return PGTheme.tertiaryText
         case .addition:
             return PGTheme.accentEmerald
         case .deletion:
-            return PGTheme.accentRose
+            return PGTheme.dangerStrong
         case .context:
-            return Color.white.opacity(0.76)
+            return PGTheme.secondaryText
         }
     }
 

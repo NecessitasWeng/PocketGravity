@@ -145,6 +145,10 @@ final class AgentEngine: ObservableObject {
 
     func selectSession(_ id: UUID) {
         guard sessions.contains(where: { $0.id == id }) else { return }
+        if activeSessionID == id {
+            refreshWorkspaceData()
+            return
+        }
         stopGenerating()
         queuedPrompts.removeAll()
         activeSessionID = id

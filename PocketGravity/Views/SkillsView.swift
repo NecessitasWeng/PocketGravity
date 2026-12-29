@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct SkillsView: View {
     @ObservedObject var engine: AgentEngine
+    var onOpenSettings: (() -> Void)? = nil
 
     @State private var showFileImportPicker = false
     @State private var showFolderImportPicker = false
@@ -143,6 +144,13 @@ struct SkillsView: View {
                         }
                     }
                 }
+
+                // Bottom clearance for the floating glass dock
+                Section {
+                    Color.clear
+                        .frame(height: 82)
+                        .listRowBackground(Color.clear)
+                }
             }
             .listStyle(.insetGrouped)
             .refreshable {
@@ -150,6 +158,15 @@ struct SkillsView: View {
             }
             .navigationTitle("Skills 技能")
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if let openSettings = onOpenSettings {
+                        Button(action: openSettings) {
+                            Image(systemName: "person.circle.fill")
+                                .font(.system(size: 19))
+                                .foregroundColor(PGTheme.primaryText)
+                        }
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
                         Button(action: { showFileImportPicker = true }) {

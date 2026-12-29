@@ -3,6 +3,7 @@ import UIKit
 
 struct SettingsView: View {
     @ObservedObject var engine: AgentEngine
+    var onDismiss: (() -> Void)? = nil
     @ObservedObject private var usageTracker = UsageTracker.shared
 
     @State private var editingProfile: ProviderProfile?
@@ -200,7 +201,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("2.0.0 (iOS 15.0+ · TrollStore Ready)")
+                        Text("2.1.0 (Kettu Edition · iOS 15.0+)")
                             .foregroundColor(PGTheme.secondaryText)
                     }
                     HStack {
@@ -213,6 +214,13 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if let dismiss = onDismiss {
+                        Button("完成") { dismiss() }
+                    }
+                }
+            }
             .sheet(item: $editingProfile) { profile in
                 ProviderEditorSheet(profile: profile) { updated in
                     engine.saveProfile(updated)

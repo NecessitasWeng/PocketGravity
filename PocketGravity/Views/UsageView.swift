@@ -22,7 +22,7 @@ struct UsageView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
         }
-        .background(PGTheme.canvasBackground.ignoresSafeArea())
+        .background(PGTheme.deskBackground.ignoresSafeArea())
         .navigationTitle("用量统计")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -163,11 +163,11 @@ struct UsageView: View {
                             }) {
                                 VStack(spacing: 6) {
                                     Spacer(minLength: 0)
-                                    RoundedRectangle(cornerRadius: 6)
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
                                         .fill(
                                             day.totalTokens == 0
-                                                ? AnyShapeStyle(PGTheme.elevatedSurface)
-                                                : (isSelected ? AnyShapeStyle(PGTheme.brandGradient) : AnyShapeStyle(PGTheme.accentIndigo.opacity(0.45)))
+                                                ? PGTheme.elevatedSurface
+                                                : (isSelected ? PGTheme.controlBlue : PGTheme.controlBlue.opacity(0.42))
                                         )
                                         .frame(height: barHeight)
 
@@ -281,7 +281,7 @@ struct UsageView: View {
                                     RoundedRectangle(cornerRadius: 4)
                                         .fill(PGTheme.elevatedSurface)
                                     RoundedRectangle(cornerRadius: 4)
-                                        .fill(PGTheme.brandGradient)
+                                        .fill(PGTheme.controlBlue)
                                         .frame(width: width)
                                 }
                             }

@@ -169,8 +169,8 @@ struct HTMLPreviewPayload: Identifiable {
     let html: String
 }
 
-/// Native iOS 15 SwiftUI Markdown renderer with NSCache-backed block caching,
-/// fenced code blocks, 1-tap copy, and live HTML Artifact preview.
+/// Editorial Kettu-style iOS 15 SwiftUI Markdown renderer with NSCache-backed block parsing,
+/// neutral sunken code blocks, 1-tap copy, and live HTML Artifact preview.
 struct MarkdownRendererView: View {
     let text: String
     var isStreaming: Bool = false
@@ -181,47 +181,54 @@ struct MarkdownRendererView: View {
     var body: some View {
         let blocks = MarkdownParseCache.shared.blocks(for: text, useCache: !isStreaming)
 
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 9) {
             ForEach(blocks) { block in
                 switch block {
                 case .heading(_, let level, let content):
                     inlineMarkdownText(content)
                         .font(headingFont(level))
                         .foregroundColor(PGTheme.primaryText)
-                        .padding(.top, level == 1 ? 6 : 3)
+                        .padding(.top, level == 1 ? 8 : 4)
 
                 case .code(let id, let lang, let code):
                     codeBlockView(id: id, language: lang, code: code)
 
                 case .quote(_, let content):
-                    HStack(alignment: .top, spacing: 8) {
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(PGTheme.accentIndigo)
-                            .frame(width: 3)
+                    HStack(alignment: .top, spacing: 10) {
+                        Rectangle()
+                            .fill(PGTheme.strongBorder)
+                            .frame(width: 2)
                         inlineMarkdownText(content)
-                            .font(.subheadline)
+                            .font(.system(size: 14.5))
                             .foregroundColor(PGTheme.secondaryText)
+                            .lineSpacing(3)
                     }
                     .padding(.vertical, 2)
 
                 case .listItem(_, let bullet, let content):
-                    HStack(alignment: .top, spacing: 6) {
+                    HStack(alignment: .top, spacing: 7) {
                         Text(bullet)
-                            .font(.subheadline)
-                            .foregroundColor(PGTheme.accentCyan)
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundColor(PGTheme.tertiaryText)
                             .frame(minWidth: 16, alignment: .trailing)
                         inlineMarkdownText(content)
-                            .font(.body)
-                            .foregroundColor(PGTheme.primaryText)
+                            .font(.system(size: 15.5))
+                            .foregroundColor(PGTheme.proseText)
+                            .lineSpacing(3.5)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                 case .divider:
-                    Divider().padding(.vertical, 4)
+                    Rectangle()
+                        .fill(PGTheme.subtleBorder)
+                        .frame(height: 0.7)
+                        .padding(.vertical, 6)
 
                 case .paragraph(_, let content):
                     inlineMarkdownText(content)
-                        .font(.body)
-                        .foregroundColor(PGTheme.primaryText)
+                        .font(.system(size: 15.5))
+                        .foregroundColor(PGTheme.proseText)
+                        .lineSpacing(3.5)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -249,8 +256,8 @@ struct MarkdownRendererView: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Text(language.isEmpty ? "code" : language)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundColor(Color.white.opacity(0.75))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(PGTheme.tertiaryText)
 
                 Spacer()
 
@@ -258,12 +265,20 @@ struct MarkdownRendererView: View {
                     Button(action: {
                         htmlPreview = HTMLPreviewPayload(title: "HTML 实时预览", html: code)
                     }) {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 3) {
                             Image(systemName: "play.fill")
                             Text("预览")
                         }
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(PGTheme.accentCyan)
+                        .foregroundColor(PGTheme.controlBlue)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(PGTheme.cardBackground)
+                        .cornerRadius(6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(PGTheme.subtleBorder, lineWidth: 0.6)
+                        )
                     }
                     .buttonStyle(.plain)
                 }
@@ -275,45 +290,52 @@ struct MarkdownRendererView: View {
                         if copiedBlockID == id { copiedBlockID = nil }
                     }
                 }) {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: copiedBlockID == id ? "checkmark" : "doc.on.doc")
                         Text(copiedBlockID == id ? "已复制" : "复制")
                     }
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(copiedBlockID == id ? PGTheme.accentEmerald : Color.white.opacity(0.8))
+                    .foregroundColor(copiedBlockID == id ? PGTheme.accentEmerald : PGTheme.secondaryText)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(PGTheme.cardBackground)
+                    .cornerRadius(6)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(PGTheme.subtleBorder, lineWidth: 0.6)
+                    )
                 }
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background(Color.white.opacity(0.06))
+            .background(PGTheme.codeHeaderBackground)
 
             ScrollView(.horizontal, showsIndicators: true) {
                 Text(code)
                     .font(.system(size: 12.5, design: .monospaced))
-                    .foregroundColor(Color(red: 0.88, green: 0.93, blue: 0.99))
+                    .foregroundColor(PGTheme.codeText)
                     .padding(12)
                     .fixedSize(horizontal: true, vertical: true)
             }
         }
         .background(PGTheme.codeBackground)
-        .cornerRadius(10)
+        .cornerRadius(12)
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(PGTheme.subtleBorder, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(PGTheme.subtleBorder, lineWidth: 0.7)
         )
     }
 
     private func headingFont(_ level: Int) -> Font {
         switch level {
-        case 1: return .system(size: 20, weight: .bold)
-        case 2: return .system(size: 17, weight: .bold)
+        case 1: return .system(size: 19, weight: .bold)
+        case 2: return .system(size: 17, weight: .semibold)
         default: return .system(size: 15.5, weight: .semibold)
         }
     }
 
     private func inlineMarkdownText(_ raw: String) -> Text {
-        // Fast path: skip expensive AttributedString Markdown parser when line has no inline markup characters
         if !raw.contains("*") && !raw.contains("`") && !raw.contains("[") && !raw.contains("_") && !raw.contains("~") {
             return Text(raw)
         }

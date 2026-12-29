@@ -2,8 +2,16 @@ import SwiftUI
 import UIKit
 import Combine
 
+/// Kettu-inspired full-screen Session Thread View (100% iOS 15.0+ native):
+/// - Floating circular glass `<` and `...` top chrome (covers bottom dock completely)
+/// - Neutral translucent user bubbles + bubbleless editorial assistant prose
+/// - Borderless inline tool activity summary expanding onto a thread rail with inline diffs
+/// - Inline bottom `Thinking · Xs` indicator (isolated 1s timer, zero parent redraws)
+/// - Warm terracotta-ringed Approval / Question dock with soft slate-blue primary CTA & "Reply instead"
+/// - Nested two-layer Composer Tray with circular Context Ring Gauge & monochrome inkFill Send/Stop
 struct ChatView: View {
     @ObservedObject var engine: AgentEngine
+    var onBack: () -> Void = {}
 
     @State private var inputText = ""
     @State private var composerHeight: CGFloat = 38
@@ -11,10 +19,11 @@ struct ChatView: View {
     @State private var showSessionDrawer = false
     @State private var showPhotoPicker = false
     @State private var showWorkspaceSheet = false
-    @State private var isPlanExpanded = true
+    @State private var isPlanExpanded = false
     @State private var lastAutoScrollTime: TimeInterval = 0
+    @State private var exportedToast = false
 
-    // Windowed rendering for smooth scrolling on long threads (iOS 15 / older iPhones)
+    // Windowed rendering for silky 60fps scrolling on long threads
     @State private var visibleWindowCount: Int = 30
 
     // Needs-You inline reply states
@@ -27,302 +36,288 @@ struct ChatView: View {
         let hiddenCount = max(0, visibleMessages.count - visibleWindowCount)
         let displayedMessages = hiddenCount > 0 ? Array(visibleMessages.suffix(visibleWindowCount)) : visibleMessages
 
-        NavigationView {
-            VStack(spacing: 0) {
-                // Live Focus + Elapsed Timer + Plan Checklist Header
-                if engine.isRunning || !engine.activeSession.planSteps.isEmpty {
-                    liveStatusBar
-                }
+        VStack(spacing: 0) {
+            // Minimal Floating Kettu Session Top Bar
+            sessionTopBar
 
-                // Error Banner
-                if let err = engine.bannerError, !err.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundColor(PGTheme.accentAmber)
-                        Text(err)
-                            .font(.caption)
-                            .foregroundColor(PGTheme.primaryText)
-                            .lineLimit(3)
-                        Spacer()
-                        if !engine.isRunning && !visibleMessages.isEmpty {
-                            Button(action: {
-                                engine.retryLastOperation()
-                            }) {
-                                Text("重试")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(PGTheme.accentIndigo.opacity(0.2))
-                                    .foregroundColor(PGTheme.accentIndigo)
-                                    .cornerRadius(6)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        Button(action: { engine.bannerError = nil }) {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundColor(PGTheme.secondaryText)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(PGTheme.accentRose.opacity(0.14))
-                }
+            // Quiet Collapsible Plan Strip (only when plan steps exist)
+            if !engine.activeSession.planSteps.isEmpty {
+                compactPlanStrip
+            }
 
-                // Main Message Feed
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        if visibleMessages.isEmpty {
-                            emptyHeroView
-                                .padding(.top, 26)
-                                .padding(.horizontal, 16)
-                                .padding(.bottom, 16)
-                        } else {
-                            LazyVStack(alignment: .leading, spacing: 14) {
-                                if hiddenCount > 0 {
-                                    HStack {
-                                        Spacer()
-                                        Button(action: {
-                                            withAnimation(.easeOut(duration: 0.18)) {
-                                                visibleWindowCount += 40
-                                            }
-                                        }) {
-                                            HStack(spacing: 5) {
-                                                Image(systemName: "clock.arrow.circlepath")
-                                                    .font(.system(size: 11))
-                                                Text("加载更早消息（还有 \(hiddenCount) 条）")
-                                                    .font(.system(size: 12, weight: .medium))
-                                            }
-                                            .foregroundColor(PGTheme.secondaryText)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 6)
-                                            .background(PGTheme.elevatedSurface)
-                                            .cornerRadius(999)
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 999)
-                                                    .stroke(PGTheme.subtleBorder, lineWidth: 1)
-                                            )
+            // Quiet Error Notice Banner
+            if let err = engine.bannerError, !err.isEmpty {
+                errorNoticeBanner(err, canRetry: !engine.isRunning && !visibleMessages.isEmpty)
+            }
+
+            // Bubbleless Editorial Thread Feed
+            ScrollViewReader { proxy in
+                ScrollView(showsIndicators: false) {
+                    if visibleMessages.isEmpty {
+                        emptySessionHero
+                            .padding(.top, 34)
+                            .padding(.horizontal, 20)
+                            .padding(.bottom, 20)
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 18) {
+                            if hiddenCount > 0 {
+                                HStack {
+                                    Spacer()
+                                    Button(action: {
+                                        withAnimation(.easeOut(duration: 0.18)) {
+                                            visibleWindowCount += 40
                                         }
-                                        .buttonStyle(.plain)
-                                        Spacer()
+                                    }) {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "clock.arrow.circlepath")
+                                                .font(.system(size: 11))
+                                            Text("加载更早消息（还有 \(hiddenCount) 条）")
+                                                .font(.system(size: 12, weight: .medium))
+                                        }
+                                        .foregroundColor(PGTheme.secondaryText)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(PGTheme.elevatedSurface)
+                                        .clipShape(Capsule())
                                     }
-                                    .padding(.bottom, 2)
+                                    .buttonStyle(.plain)
+                                    Spacer()
                                 }
-
-                                ForEach(displayedMessages) { msg in
-                                    MessageRowView(
-                                        message: msg,
-                                        isLastAssistant: msg.id == visibleMessages.last?.id && msg.role == .assistant && !engine.isRunning,
-                                        onRegenerate: { engine.regenerateLastResponse() },
-                                        onFork: { engine.forkSession(fromMessageID: msg.id) }
-                                    )
-                                    .equatable()
-                                    .id(msg.id)
-                                }
-                                Color.clear.frame(height: 10).id("BOTTOM_ANCHOR")
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
+
+                            ForEach(displayedMessages) { msg in
+                                MessageRowView(
+                                    message: msg,
+                                    isLastAssistant: msg.id == visibleMessages.last?.id && msg.role == .assistant && !engine.isRunning,
+                                    onRegenerate: { engine.regenerateLastResponse() },
+                                    onFork: { engine.forkSession(fromMessageID: msg.id) }
+                                )
+                                .equatable()
+                                .id(msg.id)
+                            }
+
+                            // Inline Bottom Live Thinking Status (Kettu "::: Thinking · 35s")
+                            if engine.isRunning && engine.pendingApproval == nil && engine.pendingQuestion == nil {
+                                inlineThinkingRow
+                                    .id("INLINE_THINKING")
+                            }
+
+                            Color.clear.frame(height: 12).id("BOTTOM_ANCHOR")
                         }
+                        .padding(.horizontal, 18)
+                        .padding(.top, 10)
+                        .padding(.bottom, 8)
                     }
-                    .background(PGTheme.canvasBackground)
-                    .onTapGesture {
-                        dismissKeyboard()
+                }
+                .background(PGTheme.canvasBackground)
+                .onTapGesture {
+                    dismissKeyboard()
+                }
+                .onChange(of: engine.activeSessionID) { _ in
+                    visibleWindowCount = 30
+                }
+                .onChange(of: visibleMessages.count) { _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
                     }
-                    .onChange(of: engine.activeSessionID) { _ in
-                        visibleWindowCount = 30
-                    }
-                    .onChange(of: visibleMessages.count) { _ in
-                        withAnimation(.easeOut(duration: 0.2)) {
+                }
+                .onChange(of: visibleMessages.last?.content) { _ in
+                    if engine.isRunning {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if now - lastAutoScrollTime >= 0.14 {
+                            lastAutoScrollTime = now
                             proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
                         }
                     }
-                    .onChange(of: visibleMessages.last?.content) { _ in
-                        if engine.isRunning {
-                            let now = ProcessInfo.processInfo.systemUptime
-                            if now - lastAutoScrollTime >= 0.14 {
-                                lastAutoScrollTime = now
-                                proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
-                            }
-                        }
-                    }
-                }
-
-                // Needs-You Interactive Cards (Approval Gate & Agent Question)
-                if let approval = engine.pendingApproval {
-                    approvalBar(approval)
-                } else if let question = engine.pendingQuestion {
-                    questionBar(question)
-                }
-
-                // Floating Frosted Bottom Composer
-                composerBar
-            }
-            .background(PGTheme.canvasBackground.ignoresSafeArea())
-            .navigationBarTitleDisplayMode(.inline)
-            .onChange(of: engine.pendingApproval?.id) { _ in
-                showApprovalReplyField = false
-                approvalReplyText = ""
-            }
-            .onChange(of: engine.pendingQuestion?.id) { _ in
-                questionReplyText = ""
-            }
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button(action: { showSessionDrawer = true }) {
-                        Image(systemName: "line.3.horizontal")
-                            .font(.system(size: 16, weight: .semibold))
-                    }
-                }
-
-                ToolbarItem(placement: .principal) {
-                    Menu {
-                        Section(header: Text("运行模式")) {
-                            ForEach(AgentMode.allCases) { mode in
-                                Button(action: { engine.setActiveMode(mode) }) {
-                                    Label(mode.displayName, systemImage: engine.activeSession.mode == mode ? "checkmark" : mode.iconName)
-                                }
-                            }
-                        }
-
-                        Section(header: Text("思考程度 (Reasoning)")) {
-                            ForEach(ReasoningEffort.allCases) { effort in
-                                Button(action: { engine.setActiveReasoningEffort(effort) }) {
-                                    Label(effort.displayName, systemImage: engine.activeProfile.reasoningEffort == effort ? "checkmark" : "brain")
-                                }
-                            }
-                        }
-
-                        Section(header: Text("切换模型配置")) {
-                            ForEach(engine.profiles) { profile in
-                                Button(action: { engine.selectProfile(profile.id) }) {
-                                    Label("\(profile.name) · \(profile.model)", systemImage: profile.id == engine.activeProfile.id ? "checkmark" : "cpu")
-                                }
-                            }
-                        }
-
-                        Section(header: Text("切换工作区")) {
-                            ForEach(engine.workspaces, id: \.self) { ws in
-                                Button(action: { engine.switchWorkspace(to: ws) }) {
-                                    Label(ws, systemImage: ws == engine.activeWorkspaceName ? "checkmark" : "folder")
-                                }
-                            }
-                        }
-
-                        if !engine.isRunning && engine.canCompactSession {
-                            Section(header: Text("上下文管理")) {
-                                Button(action: { engine.compactCurrentSession() }) {
-                                    let usageSuffix = engine.lastContextUsagePercent > 0 ? " (约 \(engine.lastContextUsagePercent)%)" : ""
-                                    Label("压缩历史上下文 (/compact)\(usageSuffix)", systemImage: "arrow.down.right.and.arrow.up.left")
-                                }
-                            }
-                        }
-                    } label: {
-                        VStack(spacing: 1) {
-                            HStack(spacing: 5) {
-                                Image(systemName: engine.activeSession.mode.iconName)
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundColor(PGTheme.accentCyan)
-                                Text(engine.activeProfile.model)
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundColor(PGTheme.primaryText)
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundColor(PGTheme.secondaryText)
-                            }
-                            let effortTag = engine.activeProfile.reasoningEffort == .off ? "" : " · 思考:\(engine.activeProfile.reasoningEffort.shortLabel)"
-                            Text("\(engine.activeSession.mode.displayName)\(effortTag) · \(engine.activeWorkspaceName)")
-                                .font(.system(size: 10))
-                                .foregroundColor(PGTheme.secondaryText)
-                        }
-                    }
-                }
-
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button(action: { engine.createNewSession() }) {
-                        Image(systemName: "square.and.pencil")
-                            .font(.system(size: 16, weight: .medium))
-                    }
                 }
             }
-            .sheet(isPresented: $showSessionDrawer) {
-                SessionDrawerView(engine: engine)
-            }
-            .sheet(isPresented: $showPhotoPicker) {
-                PhotoPickerView { attachment in
-                    pendingAttachments.append(attachment)
-                }
-            }
-            .sheet(isPresented: $showWorkspaceSheet) {
-                WorkspaceQuickSheet(engine: engine)
+
+            // Bottom Dock: Needs-You Approval / Question Dock OR Nested Tray Composer
+            if let approval = engine.pendingApproval {
+                approvalDock(approval)
+            } else if let question = engine.pendingQuestion {
+                questionDock(question)
+            } else {
+                composerTrayBar
             }
         }
-        .navigationViewStyle(.stack)
+        .background(PGTheme.canvasBackground.ignoresSafeArea())
+        .gesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    if value.startLocation.x < 28 && value.translation.width > 75 && abs(value.translation.height) < 80 {
+                        onBack()
+                    }
+                }
+        )
+        .onChange(of: engine.pendingApproval?.id) { _ in
+            showApprovalReplyField = false
+            approvalReplyText = ""
+        }
+        .onChange(of: engine.pendingQuestion?.id) { _ in
+            questionReplyText = ""
+        }
+        .sheet(isPresented: $showSessionDrawer) {
+            SessionDrawerView(engine: engine)
+        }
+        .sheet(isPresented: $showPhotoPicker) {
+            PhotoPickerView { attachment in
+                pendingAttachments.append(attachment)
+            }
+        }
+        .sheet(isPresented: $showWorkspaceSheet) {
+            WorkspaceQuickSheet(engine: engine)
+        }
     }
 
-    // MARK: - Live Focus & Plan Bar
+    // MARK: - Minimal Floating Kettu Top Bar (< | Title + Subtitle | ...)
 
-    private var liveStatusBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                if engine.isRunning {
-                    ProgressView()
-                        .scaleEffect(0.78)
-                    if engine.currentStepIndex > 0 {
-                        Text("步 \(engine.currentStepIndex)/\(engine.settings.maxAgentSteps)")
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(PGTheme.accentIndigo.opacity(0.18))
-                            .foregroundColor(PGTheme.accentIndigo)
-                            .cornerRadius(4)
+    private var sessionTopBar: some View {
+        HStack(spacing: 10) {
+            Button(action: onBack) {
+                KettuCircleIcon(systemName: "chevron.left", size: 36, iconSize: 15)
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+
+            Menu {
+                Section(header: Text("运行模式")) {
+                    ForEach(AgentMode.allCases) { mode in
+                        Button(action: { engine.setActiveMode(mode) }) {
+                            Label(mode.displayName, systemImage: engine.activeSession.mode == mode ? "checkmark" : mode.iconName)
+                        }
                     }
-                    Text(engine.liveFocusText.isEmpty ? "Agent 思考中..." : engine.liveFocusText)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(PGTheme.accentCyan)
-                        .lineLimit(1)
-                } else {
-                    Image(systemName: "checklist")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(PGTheme.accentIndigo)
-                    Text("任务执行计划")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(PGTheme.primaryText)
                 }
 
-                Spacer()
-
-                if engine.isRunning, let started = engine.activeRunStartedAt {
-                    ThinkingElapsedBadge(startedAt: started)
+                Section(header: Text("思考程度 (Reasoning)")) {
+                    ForEach(ReasoningEffort.allCases) { effort in
+                        Button(action: { engine.setActiveReasoningEffort(effort) }) {
+                            Label(effort.displayName, systemImage: engine.activeProfile.reasoningEffort == effort ? "checkmark" : "brain")
+                        }
+                    }
                 }
 
-                if !engine.activeSession.planSteps.isEmpty {
-                    let doneCount = engine.activeSession.planSteps.filter { $0.status == .done }.count
-                    Button(action: {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            isPlanExpanded.toggle()
+                Section(header: Text("切换模型配置")) {
+                    ForEach(engine.profiles) { profile in
+                        Button(action: { engine.selectProfile(profile.id) }) {
+                            Label("\(profile.name) · \(profile.model)", systemImage: profile.id == engine.activeProfile.id ? "checkmark" : "cpu")
                         }
-                    }) {
-                        HStack(spacing: 4) {
-                            Text("\(doneCount)/\(engine.activeSession.planSteps.count)")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            Image(systemName: isPlanExpanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 10))
-                        }
-                        .foregroundColor(PGTheme.secondaryText)
                     }
+                }
+
+                Section(header: Text("切换工作区")) {
+                    ForEach(engine.workspaces, id: \.self) { ws in
+                        Button(action: { engine.switchWorkspace(to: ws) }) {
+                            Label(ws, systemImage: ws == engine.activeWorkspaceName ? "checkmark" : "folder")
+                        }
+                    }
+                }
+
+                if !engine.isRunning && engine.canCompactSession {
+                    Section(header: Text("上下文")) {
+                        Button(action: { engine.compactCurrentSession() }) {
+                            let suffix = engine.lastContextUsagePercent > 0 ? " (\(engine.lastContextUsagePercent)%)" : ""
+                            Label("压缩历史上下文\(suffix)", systemImage: "arrow.down.right.and.arrow.up.left")
+                        }
+                    }
+                }
+            } label: {
+                VStack(spacing: 1.5) {
+                    HStack(spacing: 4) {
+                        Text(engine.activeSession.title)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(PGTheme.primaryText)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(PGTheme.faintText)
+                    }
+
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 9.5))
+                        let effortTag = engine.activeProfile.reasoningEffort == .off ? "" : " · \(engine.activeProfile.reasoningEffort.shortLabel)"
+                        Text("\(engine.activeWorkspaceName) · \(engine.activeProfile.model)\(effortTag)")
+                            .font(.system(size: 11.5))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(PGTheme.tertiaryText)
                 }
             }
 
-            if isPlanExpanded && !engine.activeSession.planSteps.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
+            Spacer(minLength: 4)
+
+            Menu {
+                Button(action: { showWorkspaceSheet = true }) {
+                    Label("工作区文件速览 (\(engine.currentWorkspaceFiles.count))", systemImage: "folder")
+                }
+                Button(action: { showSessionDrawer = true }) {
+                    Label("切换历史会话", systemImage: "list.bullet")
+                }
+                Button(action: { engine.createNewSession() }) {
+                    Label("新建会话", systemImage: "square.and.pencil")
+                }
+                if !engine.isRunning && engine.canCompactSession {
+                    Button(action: { engine.compactCurrentSession() }) {
+                        Label("压缩上下文 (/compact)", systemImage: "arrow.down.right.and.arrow.up.left")
+                    }
+                }
+                Divider()
+                Button(action: {
+                    UIPasteboard.general.string = engine.exportActiveSessionMarkdown()
+                    exportedToast = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { exportedToast = false }
+                }) {
+                    Label(exportedToast ? "已复制 Markdown" : "复制完整对话 Markdown", systemImage: "doc.on.doc")
+                }
+            } label: {
+                KettuCircleIcon(systemName: "ellipsis", size: 36, iconSize: 15)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .background(PGTheme.canvasBackground)
+    }
+
+    // MARK: - Quiet Collapsible Plan Strip
+
+    private var compactPlanStrip: some View {
+        let doneCount = engine.activeSession.planSteps.filter { $0.status == .done }.count
+        return VStack(alignment: .leading, spacing: 6) {
+            Button(action: {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isPlanExpanded.toggle()
+                }
+            }) {
+                HStack(spacing: 7) {
+                    Image(systemName: "checklist")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(PGTheme.tertiaryText)
+                    Text("任务计划")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(PGTheme.secondaryText)
+                    Text("\(doneCount)/\(engine.activeSession.planSteps.count)")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(PGTheme.faintText)
+                    Spacer()
+                    Image(systemName: isPlanExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(PGTheme.faintText)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if isPlanExpanded {
+                VStack(alignment: .leading, spacing: 5) {
                     ForEach(engine.activeSession.planSteps) { step in
                         HStack(spacing: 7) {
                             planStatusIcon(step.status)
-                                .font(.system(size: 12))
+                                .font(.system(size: 11.5))
                             Text(step.title)
-                                .font(.system(size: 12))
-                                .foregroundColor(step.status == .done ? PGTheme.secondaryText : PGTheme.primaryText)
+                                .font(.system(size: 12.5))
+                                .foregroundColor(step.status == .done ? PGTheme.faintText : PGTheme.secondaryText)
                                 .strikethrough(step.status == .done)
                             Spacer()
                         }
@@ -331,13 +326,13 @@ struct ChatView: View {
                 .padding(.top, 2)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(PGTheme.cardBackground)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 8)
+        .background(PGTheme.canvasBackground)
         .overlay(
             Rectangle()
                 .fill(PGTheme.subtleBorder)
-                .frame(height: 1),
+                .frame(height: 0.6),
             alignment: .bottom
         )
     }
@@ -346,163 +341,221 @@ struct ChatView: View {
     private func planStatusIcon(_ status: PlanStepStatus) -> some View {
         switch status {
         case .pending:
-            Image(systemName: "circle").foregroundColor(PGTheme.secondaryText)
+            Image(systemName: "circle").foregroundColor(PGTheme.faintText)
         case .inProgress:
-            Image(systemName: "arrow.triangle.2.circlepath.circle.fill").foregroundColor(PGTheme.accentCyan)
+            Image(systemName: "arrow.triangle.2.circlepath.circle.fill").foregroundColor(PGTheme.controlBlue)
         case .done:
             Image(systemName: "checkmark.circle.fill").foregroundColor(PGTheme.accentEmerald)
         case .failed:
-            Image(systemName: "xmark.circle.fill").foregroundColor(PGTheme.accentRose)
+            Image(systemName: "xmark.circle.fill").foregroundColor(PGTheme.dangerStrong)
         }
     }
 
-    // MARK: - Empty Hero State
+    // MARK: - Quiet Error Notice Banner
 
-    private var emptyHeroView: some View {
-        VStack(spacing: 18) {
-            ZStack {
-                Circle()
-                    .fill(PGTheme.brandGradient)
-                    .opacity(0.15)
-                    .frame(width: 68, height: 68)
-                Image(systemName: "sparkles")
-                    .font(.system(size: 30, weight: .semibold))
-                    .foregroundStyle(PGTheme.brandGradient)
+    private func errorNoticeBanner(_ err: String, canRetry: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 14))
+                .foregroundColor(PGTheme.dangerStrong)
+            Text(err)
+                .font(.system(size: 12.5))
+                .foregroundColor(PGTheme.primaryText)
+                .lineLimit(3)
+            Spacer()
+            if canRetry {
+                Button(action: { engine.retryLastOperation() }) {
+                    Text("重试")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(PGTheme.primaryButtonInk)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(PGTheme.primaryButtonBg)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            Button(action: { engine.bannerError = nil }) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(PGTheme.faintText)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(PGTheme.dangerTint)
+        .cornerRadius(12)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 6)
+    }
+
+    // MARK: - Inline Bottom Live Thinking Status (Kettu "::: Thinking · 35s")
+
+    private var inlineThinkingRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "circle.grid.3x3.fill")
+                .font(.system(size: 11))
+                .foregroundColor(PGTheme.foxOrange)
+
+            Text(engine.liveFocusText.isEmpty ? "Thinking" : engine.liveFocusText)
+                .font(.system(size: 13))
+                .foregroundColor(PGTheme.tertiaryText)
+                .lineLimit(1)
+
+            if engine.currentStepIndex > 1 {
+                Text("· 步 \(engine.currentStepIndex)/\(engine.settings.maxAgentSteps)")
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundColor(PGTheme.faintText)
             }
 
-            VStack(spacing: 6) {
-                Text("PocketGravity Workbench")
-                    .font(.system(size: 21, weight: .bold))
+            if let started = engine.activeRunStartedAt {
+                Text("·")
+                    .foregroundColor(PGTheme.faintText)
+                ThinkingElapsedBadge(startedAt: started)
+            }
+
+            Spacer()
+        }
+        .padding(.top, 2)
+    }
+
+    // MARK: - Empty Session Hero (Minimal Kettu Style)
+
+    private var emptySessionHero: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(engine.activeProfile.name)
+                    .font(.system(size: 24, weight: .bold))
                     .foregroundColor(PGTheme.primaryText)
-                Text("iOS 15 自主 Agent 工作台 · 红绿 Diff 审阅 · 排队引导 · 分支探索 · SKILL.md 技能引擎")
-                    .font(.caption)
-                    .foregroundColor(PGTheme.secondaryText)
-                    .multilineTextAlignment(.center)
+
+                let enabledSkills = engine.skills.filter { $0.isEnabled }.count
+                Text("\(engine.activeProfile.model) · \(engine.activeWorkspaceName) · \(enabledSkills) 个技能就绪")
+                    .font(.system(size: 13.5))
+                    .foregroundColor(PGTheme.tertiaryText)
             }
 
-            let enabledSkillsCount = engine.skills.filter { $0.isEnabled }.count
-            HStack(spacing: 8) {
-                statusPill(icon: "key.fill", text: engine.activeProfile.authMode.shortBadge, color: PGTheme.accentIndigo)
-                statusPill(icon: "puzzlepiece.extension.fill", text: "\(enabledSkillsCount) 技能", color: PGTheme.accentCyan)
-                statusPill(icon: "folder.fill", text: engine.activeWorkspaceName, color: PGTheme.accentEmerald)
-            }
-
-            VStack(spacing: 10) {
-                quickPromptCard(
+            VStack(spacing: 8) {
+                quickSuggestionRow(
                     icon: "globe",
-                    title: "深度联网调研并保存报告",
-                    prompt: "请联网搜索最近一周 AI Agent 领域最值得关注的 3 个新进展，分别抓取正文核验后，在工作区写一份结构化的 report.md 报告并总结给我。"
+                    title: "深度联网调研并写入报告",
+                    prompt: "请联网搜索最近一周 AI Agent 领域最值得关注的 3 个新进展，抓取正文核验后在工作区生成结构化 report.md 并总结要点。"
                 )
-                quickPromptCard(
+                quickSuggestionRow(
                     icon: "chart.bar.xaxis",
-                    title: "JS 精确运算 + HTML 可视化看板",
-                    prompt: "帮我用 JavaScript 沙盒计算：每月定投 3000 元、年化 8%、坚持 15 年的复利增长曲线，并生成一个美观的手机端单文件 HTML 图表保存到工作区 compound.html。"
+                    title: "JS 精确运算 + 手机端 HTML 图表",
+                    prompt: "用 JavaScript 沙盒计算每月定投 3000 元、年化 8%、15 年复利曲线，并生成简洁适配手机竖屏的单文件 compound.html 保存到工作区。"
                 )
-                quickPromptCard(
+                quickSuggestionRow(
                     icon: "puzzlepiece.extension",
-                    title: "检视当前已接入的 Skills 与工作区",
-                    prompt: "请列出当前工作区的所有文件，并说明你现在接入了哪些可用 Skills 以及各自能帮我做什么。"
+                    title: "盘点当前工作区与已接入 Skills",
+                    prompt: "请列出当前工作区文件，并简述已启用的 SKILL.md 技能各自适合处理的任务。"
                 )
             }
-            .padding(.top, 4)
         }
     }
 
-    private func statusPill(icon: String, text: String, color: Color) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon)
-                .font(.system(size: 10, weight: .semibold))
-            Text(text)
-                .font(.system(size: 11, weight: .medium))
-        }
-        .foregroundColor(color)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(color.opacity(0.12))
-        .cornerRadius(999)
-    }
-
-    private func quickPromptCard(icon: String, title: String, prompt: String) -> some View {
-        Button(action: {
-            engine.sendUserMessage(text: prompt)
-        }) {
+    private func quickSuggestionRow(icon: String, title: String, prompt: String) -> some View {
+        Button(action: { engine.sendUserMessage(text: prompt) }) {
             HStack(spacing: 12) {
                 Image(systemName: icon)
-                    .font(.system(size: 17))
-                    .foregroundColor(PGTheme.accentCyan)
-                    .frame(width: 30)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(PGTheme.secondaryText)
+                    .frame(width: 30, height: 30)
+                    .background(PGTheme.elevatedSurface)
+                    .cornerRadius(8)
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundColor(PGTheme.primaryText)
                     Text(prompt)
-                        .font(.caption)
-                        .foregroundColor(PGTheme.secondaryText)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
+                        .font(.system(size: 12.5))
+                        .foregroundColor(PGTheme.tertiaryText)
+                        .lineLimit(1)
                 }
                 Spacer()
                 Image(systemName: "arrow.up.right")
-                    .font(.caption)
-                    .foregroundColor(PGTheme.secondaryText)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(PGTheme.faintText)
             }
-            .padding(12)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
             .background(PGTheme.cardBackground)
-            .cornerRadius(12)
+            .cornerRadius(14)
             .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(PGTheme.subtleBorder, lineWidth: 1)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(PGTheme.subtleBorder, lineWidth: 0.8)
             )
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - Needs-You: Tool Approval Gate (with Diff Preview + Reply Instead)
+    // MARK: - Kettu Warm-Ringed Approval Dock (Screen 3 Signature!)
 
-    private func approvalBar(_ approval: PendingToolApproval) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 6) {
-                Image(systemName: "shield.lefthalf.filled")
+    private func approvalDock(_ approval: PendingToolApproval) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            // Header: Action title on left | Quiet "Reply instead" on right
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.up.to.line")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(PGTheme.secondaryText)
+                Text("确认 \(approval.displayTitle)")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(PGTheme.accentAmber)
-                Text("待确认：\(approval.displayTitle)")
-                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundColor(PGTheme.primaryText)
                     .lineLimit(1)
+
                 Spacer()
-                Text(approval.toolName)
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundColor(PGTheme.accentAmber)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(PGTheme.accentAmber.opacity(0.14))
-                    .cornerRadius(5)
+
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showApprovalReplyField.toggle()
+                    }
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "text.bubble")
+                            .font(.system(size: 11.5))
+                        Text(showApprovalReplyField ? "收起" : "改口回复")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundColor(PGTheme.secondaryText)
+                }
+                .buttonStyle(.plain)
             }
 
+            // Diff or Structured Payload Preview
             if let diff = approval.diffPreview, !diff.isEmpty {
-                DiffPreviewView(diffText: diff, summary: approval.diffSummary, maxHeight: 155)
+                DiffPreviewView(diffText: diff, summary: approval.diffSummary, maxHeight: 145)
             } else {
                 ScrollView {
                     Text(approval.argumentsPretty)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: 11.5, design: .monospaced))
                         .foregroundColor(PGTheme.secondaryText)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: 90)
-                .padding(8)
-                .background(PGTheme.elevatedSurface)
-                .cornerRadius(8)
+                .frame(maxHeight: 88)
+                .padding(10)
+                .background(PGTheme.codeBackground)
+                .cornerRadius(12)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(PGTheme.subtleBorder, lineWidth: 0.6)
+                )
             }
 
+            // Optional inline Reply Instead bar
             if showApprovalReplyField {
                 HStack(spacing: 8) {
                     TextField("告诉 Agent 改为怎么处理...", text: $approvalReplyText)
-                        .font(.system(size: 13))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(PGTheme.elevatedSurface)
-                        .cornerRadius(8)
+                        .font(.system(size: 14))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(PGTheme.composerCard)
+                        .cornerRadius(12)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(PGTheme.hairlineBorder, lineWidth: 0.7)
+                        )
 
                     Button(action: {
                         let feedback = approvalReplyText
@@ -511,98 +564,90 @@ struct ChatView: View {
                         dismissKeyboard()
                         engine.resolveToolApproval(approved: false, customFeedback: feedback)
                     }) {
-                        Text("发送")
-                            .font(.system(size: 13, weight: .semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(PGTheme.accentIndigo)
-                            .foregroundColor(.white)
-                            .cornerRadius(8)
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(PGTheme.onInkFill)
+                            .frame(width: 34, height: 34)
+                            .background(PGTheme.inkFill)
+                            .clipShape(Circle())
                     }
                     .disabled(approvalReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .buttonStyle(.plain)
                 }
             }
 
-            HStack(spacing: 8) {
-                Button(action: {
-                    engine.resolveToolApproval(approved: false)
-                }) {
-                    Text("拒绝")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(PGTheme.accentRose.opacity(0.15))
-                        .foregroundColor(PGTheme.accentRose)
-                        .cornerRadius(9)
-                }
-
-                Button(action: {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        showApprovalReplyField.toggle()
+            // Stacked Full-Width Kettu Buttons: Soft Slate-Blue Primary + Quiet Matte Secondary
+            VStack(spacing: 8) {
+                Button(action: { engine.resolveToolApproval(approved: true) }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("允许执行")
+                            .font(.system(size: 15, weight: .semibold))
                     }
-                }) {
-                    Text(showApprovalReplyField ? "收起" : "改口回复")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(PGTheme.elevatedSurface)
-                        .foregroundColor(PGTheme.primaryText)
-                        .cornerRadius(9)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 9)
-                                .stroke(PGTheme.subtleBorder, lineWidth: 1)
-                        )
+                    .foregroundColor(PGTheme.primaryButtonInk)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
+                    .background(PGTheme.primaryButtonBg)
+                    .cornerRadius(14)
                 }
+                .buttonStyle(.plain)
 
-                Button(action: {
-                    engine.resolveToolApproval(approved: true)
-                }) {
-                    Text("允许执行")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(PGTheme.accentEmerald)
-                        .foregroundColor(.white)
-                        .cornerRadius(9)
+                Button(action: { engine.resolveToolApproval(approved: false) }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 13, weight: .medium))
+                        Text("暂不执行")
+                            .font(.system(size: 14.5, weight: .medium))
+                    }
+                    .foregroundColor(PGTheme.primaryText)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 42)
+                    .background(PGTheme.elevatedSurface)
+                    .cornerRadius(14)
                 }
+                .buttonStyle(.plain)
             }
         }
-        .padding(12)
-        .background(PGTheme.cardBackground)
-        .cornerRadius(14)
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(PGTheme.accentAmber.opacity(0.45), lineWidth: 1.2)
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(PGTheme.composerTray)
         )
-        .padding(.horizontal, 10)
-        .padding(.bottom, 6)
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(PGTheme.attentionRing, lineWidth: 1.1)
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
     }
 
-    // MARK: - Needs-You: Interactive Agent Question Card (ask_user)
+    // MARK: - Kettu Warm-Ringed Interactive Question Dock (ask_user)
 
-    private func questionBar(_ question: PendingAgentQuestion) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: "questionmark.bubble.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(PGTheme.accentAmber)
-                Text("Agent 向你提问")
+    private func questionDock(_ question: PendingAgentQuestion) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 7) {
+                Image(systemName: "questionmark.bubble")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(PGTheme.accentAmber)
+                    .foregroundColor(PGTheme.attentionText)
+                Text("Agent 向你提问")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(PGTheme.primaryText)
                 Spacer()
                 Button(action: {
-                    engine.answerPendingQuestion("跳过此问题，请你按最佳默认方案继续")
+                    engine.answerPendingQuestion("跳过此问题，请按最佳默认方案继续")
                 }) {
                     Text("跳过")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(PGTheme.secondaryText)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(PGTheme.tertiaryText)
                 }
                 .buttonStyle(.plain)
             }
 
             Text(question.question)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundColor(PGTheme.primaryText)
+                .font(.system(size: 14.5))
+                .foregroundColor(PGTheme.proseText)
+                .lineSpacing(2.5)
                 .fixedSize(horizontal: false, vertical: true)
 
             if !question.options.isEmpty {
@@ -614,22 +659,22 @@ struct ChatView: View {
                             engine.answerPendingQuestion(opt)
                         }) {
                             HStack(spacing: 8) {
-                                Image(systemName: "arrow.turn.down.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(PGTheme.accentCyan)
                                 Text(opt)
-                                    .font(.system(size: 13, weight: .medium))
+                                    .font(.system(size: 14, weight: .medium))
                                     .foregroundColor(PGTheme.primaryText)
                                     .multilineTextAlignment(.leading)
                                 Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(PGTheme.faintText)
                             }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 8)
-                            .background(PGTheme.elevatedSurface)
-                            .cornerRadius(9)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 10)
+                            .background(PGTheme.composerCard)
+                            .cornerRadius(12)
                             .overlay(
-                                RoundedRectangle(cornerRadius: 9)
-                                    .stroke(PGTheme.subtleBorder, lineWidth: 1)
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(PGTheme.subtleBorder, lineWidth: 0.7)
                             )
                         }
                         .buttonStyle(.plain)
@@ -639,293 +684,302 @@ struct ChatView: View {
 
             HStack(spacing: 8) {
                 TextField("或输入自定义回答...", text: $questionReplyText)
-                    .font(.system(size: 13.5))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(PGTheme.elevatedSurface)
-                    .cornerRadius(9)
+                    .font(.system(size: 14.5))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(PGTheme.composerCard)
+                    .cornerRadius(14)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(PGTheme.hairlineBorder, lineWidth: 0.7)
+                    )
 
+                let canReply = !questionReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 Button(action: {
-                    let answer = questionReplyText
+                    let ans = questionReplyText
                     questionReplyText = ""
                     dismissKeyboard()
-                    engine.answerPendingQuestion(answer)
+                    engine.answerPendingQuestion(ans)
                 }) {
-                    Text("回复")
-                        .font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(PGTheme.accentIndigo)
-                        .foregroundColor(.white)
-                        .cornerRadius(9)
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(PGTheme.onInkFill)
+                        .frame(width: 34, height: 34)
+                        .background(canReply ? PGTheme.inkFill : PGTheme.strongBorder)
+                        .clipShape(Circle())
                 }
-                .disabled(questionReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canReply)
+                .buttonStyle(.plain)
             }
         }
-        .padding(12)
-        .background(PGTheme.cardBackground)
-        .cornerRadius(14)
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(PGTheme.accentAmber.opacity(0.45), lineWidth: 1.2)
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(PGTheme.composerTray)
         )
-        .padding(.horizontal, 10)
-        .padding(.bottom, 6)
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(PGTheme.attentionRing, lineWidth: 1.1)
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
     }
 
-    // MARK: - Floating Frosted Desktop-Grade Composer
+    // MARK: - Kettu Nested Two-Layer Tray Composer (Outer Tray + Inner Card)
 
-    private var composerBar: some View {
+    private var composerTrayBar: some View {
         let canSend = !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
 
-        return VStack(spacing: 6) {
-            // Queued Follow-Up Strip
+        return VStack(spacing: 8) {
+            // Tucked Queued Prompts Tab above Tray (mirrors Kettu ComposerTab)
             if !engine.queuedPrompts.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         HStack(spacing: 4) {
                             Image(systemName: "list.bullet.indent")
-                                .font(.system(size: 10, weight: .bold))
-                            Text("待发队列 (\(engine.queuedPrompts.count))")
                                 .font(.system(size: 10.5, weight: .semibold))
+                            Text("待发队列 \(engine.queuedPrompts.count)")
+                                .font(.system(size: 11.5, weight: .semibold))
                         }
-                        .foregroundColor(PGTheme.accentCyan)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(PGTheme.accentCyan.opacity(0.14))
-                        .cornerRadius(999)
+                        .foregroundColor(PGTheme.secondaryText)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(PGTheme.elevatedSurface)
+                        .clipShape(Capsule())
 
                         ForEach(engine.queuedPrompts) { item in
                             HStack(spacing: 5) {
                                 Text(item.text.isEmpty ? "[图片]" : item.text)
-                                    .font(.system(size: 11.5))
+                                    .font(.system(size: 12))
                                     .foregroundColor(PGTheme.primaryText)
                                     .lineLimit(1)
-                                    .frame(maxWidth: 150, alignment: .leading)
-                                Button(action: {
-                                    engine.removeQueuedFollowUp(item.id)
-                                }) {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 12))
-                                        .foregroundColor(PGTheme.secondaryText)
+                                    .frame(maxWidth: 160, alignment: .leading)
+                                Button(action: { engine.removeQueuedFollowUp(item.id) }) {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundColor(PGTheme.faintText)
                                 }
                                 .buttonStyle(.plain)
                             }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(PGTheme.elevatedSurface)
-                            .cornerRadius(999)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(PGTheme.cardBackground)
+                            .clipShape(Capsule())
                             .overlay(
-                                RoundedRectangle(cornerRadius: 999)
-                                    .stroke(PGTheme.subtleBorder, lineWidth: 1)
+                                Capsule()
+                                    .stroke(PGTheme.subtleBorder, lineWidth: 0.7)
                             )
                         }
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 14)
                 }
             }
 
-            // Main Frosted Floating Card
-            VStack(spacing: 6) {
-                // Pending Image Attachment Thumbnails
-                if !pendingAttachments.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(pendingAttachments) { att in
-                                ZStack(alignment: .topTrailing) {
-                                    if let uiImg = AttachmentStore.shared.cachedImage(for: att) {
-                                        Image(uiImage: uiImg)
-                                            .resizable()
-                                            .scaledToFill()
-                                            .frame(width: 52, height: 52)
-                                            .clipped()
-                                            .cornerRadius(8)
+            // Outer Tray (cornerRadius: 26)
+            VStack(spacing: 8) {
+                // Inner Composer Card (cornerRadius: 18)
+                VStack(alignment: .leading, spacing: 6) {
+                    if !pendingAttachments.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(pendingAttachments) { att in
+                                    ZStack(alignment: .topTrailing) {
+                                        if let uiImg = AttachmentStore.shared.cachedImage(for: att) {
+                                            Image(uiImage: uiImg)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .frame(width: 50, height: 50)
+                                                .clipped()
+                                                .cornerRadius(10)
+                                        }
+                                        Button(action: {
+                                            pendingAttachments.removeAll { $0.id == att.id }
+                                        }) {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.system(size: 15))
+                                                .foregroundColor(.white)
+                                                .background(Circle().fill(Color.black.opacity(0.65)))
+                                        }
+                                        .offset(x: 4, y: -4)
                                     }
-                                    Button(action: {
-                                        pendingAttachments.removeAll { $0.id == att.id }
-                                    }) {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 15))
-                                            .foregroundColor(.white)
-                                            .background(Circle().fill(Color.black.opacity(0.65)))
-                                    }
-                                    .offset(x: 5, y: -5)
                                 }
                             }
+                            .padding(.horizontal, 10)
+                            .padding(.top, 8)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.top, 6)
                     }
-                }
 
-                // Input Row (ALWAYS unlocked — supports Queue & Steer while running)
-                HStack(alignment: .bottom, spacing: 8) {
                     ZStack(alignment: .topLeading) {
                         if inputText.isEmpty {
                             Text(engine.isRunning
-                                 ? "运行中可继续输入：点「排队」或「引导」..."
-                                 : (engine.activeSession.mode == .agent ? "下达任务给 Agent（可联网/读技能/写文件）..." : "输入消息..."))
-                                .font(.system(size: 15))
-                                .foregroundColor(PGTheme.secondaryText.opacity(0.65))
-                                .padding(.horizontal, 8)
+                                 ? "运行中可继续输入：排队或立即引导..."
+                                 : (engine.activeSession.mode == .agent ? "向 \(engine.activeProfile.name) 下达任务..." : "输入消息..."))
+                                .font(.system(size: 15.5))
+                                .foregroundColor(PGTheme.faintText)
+                                .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
                                 .allowsHitTesting(false)
                         }
                         GrowingTextView(text: $inputText, calculatedHeight: $composerHeight)
                             .frame(height: composerHeight)
+                            .padding(.horizontal, 4)
                     }
-                    .padding(.horizontal, 4)
-
-                    if engine.isRunning {
-                        if canSend {
-                            HStack(spacing: 5) {
-                                Button(action: enqueueDraft) {
-                                    Text("排队")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundColor(PGTheme.accentCyan)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 7)
-                                        .background(PGTheme.accentCyan.opacity(0.15))
-                                        .cornerRadius(9)
-                                }
-                                .buttonStyle(.plain)
-
-                                Button(action: steerDraft) {
-                                    Text("引导")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundColor(.white)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 7)
-                                        .background(PGTheme.accentIndigo)
-                                        .cornerRadius(9)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.bottom, 3)
-                        }
-
-                        Button(action: { engine.stopGenerating() }) {
-                            Image(systemName: "stop.circle.fill")
-                                .font(.system(size: 30))
-                                .foregroundColor(PGTheme.accentRose)
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        Button(action: sendMessage) {
-                            Image(systemName: "arrow.up.circle.fill")
-                                .font(.system(size: 31))
-                                .foregroundStyle(canSend ? AnyShapeStyle(PGTheme.brandGradient) : AnyShapeStyle(PGTheme.secondaryText.opacity(0.38)))
-                        }
-                        .disabled(!canSend)
-                        .buttonStyle(.plain)
-                    }
+                    .padding(.vertical, 2)
                 }
-                .padding(.horizontal, 8)
-                .padding(.top, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(PGTheme.composerCard)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(PGTheme.hairlineBorder, lineWidth: 0.6)
+                )
 
-                // Compact Workbench Utility Row inside Composer
+                // Tray Bottom Control Bar (Quiet Monochrome Tools + Violet Auto + Ring Gauge + inkFill Send/Stop)
                 HStack(spacing: 8) {
-                    // Photo Picker
+                    // Attach photo (+)
                     Button(action: { showPhotoPicker = true }) {
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 14, weight: .medium))
+                        Image(systemName: "plus")
+                            .font(.system(size: 15, weight: .medium))
                             .foregroundColor(PGTheme.secondaryText)
-                            .frame(width: 28, height: 26)
-                            .background(PGTheme.elevatedSurface.opacity(0.85))
-                            .cornerRadius(7)
+                            .frame(width: 30, height: 30)
+                            .background(PGTheme.composerCard)
+                            .clipShape(Circle())
+                            .overlay(
+                                Circle()
+                                    .stroke(PGTheme.subtleBorder, lineWidth: 0.6)
+                            )
                     }
                     .buttonStyle(.plain)
 
-                    // In-Thread Workspace Quick Drawer
+                    // Workspace Quick Drawer
                     Button(action: { showWorkspaceSheet = true }) {
                         HStack(spacing: 4) {
                             Image(systemName: "folder")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text(engine.currentWorkspaceFiles.isEmpty ? "工作区" : "\(engine.currentWorkspaceFiles.count)")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 12, weight: .medium))
+                            if !engine.currentWorkspaceFiles.isEmpty {
+                                Text("\(engine.currentWorkspaceFiles.count)")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                            }
                         }
                         .foregroundColor(PGTheme.secondaryText)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(PGTheme.elevatedSurface.opacity(0.85))
-                        .cornerRadius(7)
+                        .padding(.horizontal, 9)
+                        .frame(height: 30)
+                        .background(PGTheme.composerCard)
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(PGTheme.subtleBorder, lineWidth: 0.6)
+                        )
                     }
                     .buttonStyle(.plain)
 
-                    // Auto / Ask Approval Policy Pill
+                    // Kettu Violet Auto / Warm Ask Policy Pill
                     Button(action: {
                         engine.settings.approvalPolicy = engine.settings.approvalPolicy == .autoExecute ? .askBeforeMutate : .autoExecute
                         engine.saveSettings()
                     }) {
-                        HStack(spacing: 3) {
-                            Image(systemName: engine.settings.approvalPolicy == .autoExecute ? "bolt.fill" : "shield.fill")
-                                .font(.system(size: 9.5, weight: .bold))
-                            Text(engine.settings.approvalPolicy.shortLabel)
-                                .font(.system(size: 11, weight: .bold))
-                        }
-                        .foregroundColor(engine.settings.approvalPolicy == .autoExecute ? PGTheme.accentCyan : PGTheme.accentAmber)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(
-                            (engine.settings.approvalPolicy == .autoExecute ? PGTheme.accentCyan : PGTheme.accentAmber).opacity(0.13)
-                        )
-                        .cornerRadius(7)
+                        let isAuto = engine.settings.approvalPolicy == .autoExecute
+                        Text(engine.settings.approvalPolicy.shortLabel)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(isAuto ? PGTheme.accentViolet : PGTheme.accentAmber)
+                            .padding(.horizontal, 9)
+                            .frame(height: 30)
+                            .background(isAuto ? PGTheme.violetTint : PGTheme.warningTint)
+                            .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
 
-                    // Active Reasoning Effort Badge
-                    if engine.activeProfile.reasoningEffort != .off {
-                        HStack(spacing: 3) {
-                            Image(systemName: "brain")
-                                .font(.system(size: 9.5))
-                            Text(engine.activeProfile.reasoningEffort.shortLabel)
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        }
-                        .foregroundColor(PGTheme.accentIndigo)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 5)
-                        .background(PGTheme.accentIndigo.opacity(0.13))
-                        .cornerRadius(7)
-                    }
-
-                    Spacer()
-
-                    // Context Usage Pill (tap to /compact when eligible)
+                    // Context Usage Ring Gauge (tap to /compact when available)
                     if engine.lastContextUsagePercent > 0 || engine.canCompactSession {
                         let pct = engine.lastContextUsagePercent
-                        let pctColor: Color = pct >= 85 ? PGTheme.accentRose : (pct >= 70 ? PGTheme.accentAmber : PGTheme.secondaryText)
                         Button(action: {
                             if !engine.isRunning && engine.canCompactSession {
                                 engine.compactCurrentSession()
                             }
                         }) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.down.right.and.arrow.up.left")
-                                    .font(.system(size: 9.5, weight: .semibold))
+                            HStack(spacing: 5) {
+                                KettuRingGauge(percent: max(pct, 6), size: 14, lineWidth: 2.1)
                                 Text(pct > 0 ? "\(pct)%" : "压缩")
-                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                    .foregroundColor(
+                                        pct >= 90 ? PGTheme.dangerStrong
+                                        : (pct >= 70 ? PGTheme.accentAmber : PGTheme.secondaryText)
+                                    )
                             }
-                            .foregroundColor(pctColor)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 5)
-                            .background(pct >= 70 ? pctColor.opacity(0.14) : PGTheme.elevatedSurface.opacity(0.85))
-                            .cornerRadius(7)
+                            .padding(.horizontal, 8)
+                            .frame(height: 30)
                         }
                         .disabled(engine.isRunning || !engine.canCompactSession)
                         .buttonStyle(.plain)
                     }
+
+                    Spacer(minLength: 4)
+
+                    // Right Action Cluster: Queue / Steer / Stop OR Monochrome Send
+                    if engine.isRunning {
+                        if canSend {
+                            Button(action: enqueueDraft) {
+                                Text("排队")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(PGTheme.secondaryText)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 30)
+                                    .background(PGTheme.composerCard)
+                                    .clipShape(Capsule())
+                                    .overlay(
+                                        Capsule()
+                                            .stroke(PGTheme.hairlineBorder, lineWidth: 0.6)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+
+                            Button(action: steerDraft) {
+                                Text("引导")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(PGTheme.primaryButtonInk)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 30)
+                                    .background(PGTheme.primaryButtonBg)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        // Kettu Monochrome inkFill Stop Circle
+                        Button(action: { engine.stopGenerating() }) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(PGTheme.onInkFill)
+                                .frame(width: 32, height: 32)
+                                .background(PGTheme.inkFill)
+                                .clipShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        // Kettu Monochrome inkFill Send Circle
+                        Button(action: sendMessage) {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(canSend ? PGTheme.onInkFill : PGTheme.faintText)
+                                .frame(width: 32, height: 32)
+                                .background(canSend ? PGTheme.inkFill : PGTheme.elevatedSurface)
+                                .clipShape(Circle())
+                        }
+                        .disabled(!canSend)
+                        .buttonStyle(.plain)
+                    }
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 8)
+                .padding(.horizontal, 4)
             }
+            .padding(8)
             .background(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(PGTheme.cardBackground.opacity(0.82))
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    .fill(PGTheme.composerTray)
             )
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(PGTheme.subtleBorder, lineWidth: 1)
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    .stroke(PGTheme.subtleBorder, lineWidth: 0.7)
             )
             .padding(.horizontal, 10)
             .padding(.bottom, 6)
@@ -973,12 +1027,8 @@ private struct ThinkingElapsedBadge: View {
 
     var body: some View {
         Text(formattedElapsed)
-            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-            .foregroundColor(PGTheme.secondaryText)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(PGTheme.elevatedSurface)
-            .cornerRadius(5)
+            .font(.system(size: 12.5, design: .monospaced))
+            .foregroundColor(PGTheme.faintText)
             .onReceive(timer) { tick in
                 now = tick
             }
@@ -989,11 +1039,11 @@ private struct ThinkingElapsedBadge: View {
         if secs < 60 {
             return "\(secs)s"
         }
-        return String(format: "%dm%02ds", secs / 60, secs % 60)
+        return String(format: "%dm %02ds", secs / 60, secs % 60)
     }
 }
 
-// MARK: - Message Row View
+// MARK: - Bubbleless Message Row View
 
 private struct MessageRowView: View, Equatable {
     let message: ChatMessage
@@ -1012,13 +1062,14 @@ private struct MessageRowView: View, Equatable {
         if message.role == .user {
             userBubble
         } else {
-            assistantCard
+            assistantEditorialTurn
         }
     }
 
+    // Neutral matte translucent user bubble (Exact Kettu Screen 3!)
     private var userBubble: some View {
         HStack {
-            Spacer(minLength: 40)
+            Spacer(minLength: 48)
             VStack(alignment: .trailing, spacing: 6) {
                 if !message.attachments.isEmpty {
                     HStack(spacing: 6) {
@@ -1029,22 +1080,21 @@ private struct MessageRowView: View, Equatable {
                                     .scaledToFill()
                                     .frame(width: 110, height: 110)
                                     .clipped()
-                                    .cornerRadius(10)
+                                    .cornerRadius(12)
                             }
                         }
                     }
                 }
                 if !message.content.isEmpty {
                     Text(message.content)
-                        .font(.body)
+                        .font(.system(size: 15.5))
                         .foregroundColor(PGTheme.userBubbleText)
+                        .lineSpacing(2.5)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .background(PGTheme.userBubbleBackground)
-                        .cornerRadius(16)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16)
-                                .stroke(PGTheme.subtleBorder, lineWidth: 1)
+                        .background(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .fill(PGTheme.userBubbleBackground)
                         )
                         .textSelection(.enabled)
                 }
@@ -1052,61 +1102,61 @@ private struct MessageRowView: View, Equatable {
         }
     }
 
-    private var assistantCard: some View {
+    // Completely Bubbleless Assistant Prose directly on Canvas!
+    private var assistantEditorialTurn: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Editorial Header
-            HStack(spacing: 6) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundStyle(PGTheme.brandGradient)
-                Text("PocketGravity")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(PGTheme.secondaryText)
-                if message.isStreaming {
-                    ProgressView().scaleEffect(0.62)
-                }
-                Spacer()
-            }
-
-            // Reasoning / Thinking Accordion
+            // Borderless Inline Reasoning Row
             if !message.reasoning.isEmpty {
-                DisclosureGroup(isExpanded: $showReasoning) {
-                    Text(message.reasoning)
-                        .font(.system(size: 12.5))
-                        .foregroundColor(PGTheme.secondaryText)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 6)
-                        .textSelection(.enabled)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "brain")
-                            .font(.system(size: 12))
-                            .foregroundColor(PGTheme.accentIndigo)
-                        Text("思考过程 (\(message.reasoning.count) 字)")
-                            .font(.system(size: 12, weight: .medium))
+                VStack(alignment: .leading, spacing: 6) {
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showReasoning.toggle()
+                        }
+                    }) {
+                        HStack(spacing: 6) {
+                            Image(systemName: showReasoning ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(PGTheme.faintText)
+                            Image(systemName: "brain")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(PGTheme.tertiaryText)
+                            Text("思考过程 · \(message.reasoning.count) 字")
+                                .font(.system(size: 13))
+                                .foregroundColor(PGTheme.tertiaryText)
+                            Spacer()
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    if showReasoning {
+                        Text(message.reasoning)
+                            .font(.system(size: 13))
                             .foregroundColor(PGTheme.secondaryText)
+                            .lineSpacing(3)
+                            .padding(.leading, 12)
+                            .overlay(
+                                Rectangle()
+                                    .fill(PGTheme.subtleBorder)
+                                    .frame(width: 1.5),
+                                alignment: .leading
+                            )
+                            .padding(.leading, 4)
+                            .textSelection(.enabled)
                     }
                 }
-                .padding(10)
-                .background(PGTheme.elevatedSurface)
-                .cornerRadius(10)
             }
 
-            // Collapsed Turn Tool Summary Group (Auto-expands while running, collapses on finish)
+            // Borderless Inline Collapsed Tool Activity Summary (Screen 3 exact rhythm!)
             if !message.toolCalls.isEmpty {
                 TurnToolsGroupView(toolCalls: message.toolCalls)
             }
 
-            // Rendered Markdown Content
+            // Direct Bubbleless Markdown Prose
             if !message.content.isEmpty {
                 MarkdownRendererView(text: message.content, isStreaming: message.isStreaming)
-            } else if message.isStreaming && message.toolCalls.isEmpty && message.reasoning.isEmpty {
-                Text("正在等待模型响应...")
-                    .font(.caption)
-                    .foregroundColor(PGTheme.secondaryText)
             }
 
-            // Action Footer (Copy · Branch/Fork · Regenerate)
+            // Quiet Monochrome Action Row
             if !message.isStreaming && !message.content.isEmpty {
                 HStack(spacing: 16) {
                     Button(action: {
@@ -1118,8 +1168,8 @@ private struct MessageRowView: View, Equatable {
                             Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             Text(copied ? "已复制" : "复制")
                         }
-                        .font(.caption)
-                        .foregroundColor(copied ? PGTheme.accentEmerald : PGTheme.secondaryText)
+                        .font(.system(size: 12))
+                        .foregroundColor(copied ? PGTheme.accentEmerald : PGTheme.faintText)
                     }
                     .buttonStyle(.plain)
 
@@ -1128,8 +1178,8 @@ private struct MessageRowView: View, Equatable {
                             Image(systemName: "arrow.triangle.branch")
                             Text("分支")
                         }
-                        .font(.caption)
-                        .foregroundColor(PGTheme.secondaryText)
+                        .font(.system(size: 12))
+                        .foregroundColor(PGTheme.faintText)
                     }
                     .buttonStyle(.plain)
 
@@ -1137,10 +1187,10 @@ private struct MessageRowView: View, Equatable {
                         Button(action: onRegenerate) {
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.clockwise")
-                                Text("重新生成")
+                                Text("重写")
                             }
-                            .font(.caption)
-                            .foregroundColor(PGTheme.secondaryText)
+                            .font(.system(size: 12))
+                            .foregroundColor(PGTheme.faintText)
                         }
                         .buttonStyle(.plain)
                     }
@@ -1150,17 +1200,10 @@ private struct MessageRowView: View, Equatable {
                 .padding(.top, 2)
             }
         }
-        .padding(13)
-        .background(PGTheme.cardBackground)
-        .cornerRadius(14)
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(PGTheme.subtleBorder, lineWidth: 1)
-        )
     }
 }
 
-// MARK: - Collapsed Turn Tools Summary Group
+// MARK: - Borderless Inline Collapsed Tool Summary + Thread Rail
 
 private struct TurnToolsGroupView: View {
     let toolCalls: [ToolCallRecord]
@@ -1174,15 +1217,21 @@ private struct TurnToolsGroupView: View {
         userExpanded || hasActiveTool
     }
 
-    private var hasFailure: Bool {
-        toolCalls.contains { $0.status == .failed || $0.status == .rejected || $0.isError }
+    private var uniqueIcons: [String] {
+        var seen: [String] = []
+        for tc in toolCalls {
+            if !seen.contains(tc.iconName) {
+                seen.append(tc.iconName)
+            }
+            if seen.count >= 3 { break }
+        }
+        return seen
     }
 
-    private var summaryDiffBadge: String? {
-        let summaries = toolCalls.compactMap { $0.diffSummary }
-        guard !summaries.isEmpty else { return nil }
-        if summaries.count == 1 { return summaries[0] }
-        return "\(summaries.count) 处变更"
+    private var summaryDiff: String? {
+        let diffs = toolCalls.compactMap { $0.diffSummary }
+        guard !diffs.isEmpty else { return nil }
+        return diffs.count == 1 ? diffs[0] : "\(diffs.count) 处修改"
     }
 
     private var totalDurationText: String? {
@@ -1191,9 +1240,7 @@ private struct TurnToolsGroupView: View {
             return acc + max(0, end.timeIntervalSince(item.startedAt))
         }
         guard total > 0 else { return nil }
-        if total < 1.0 {
-            return String(format: "%.0fms", total * 1000)
-        }
+        if total < 1.0 { return String(format: "%.0fms", total * 1000) }
         return String(format: "%.1fs", total)
     }
 
@@ -1201,208 +1248,186 @@ private struct TurnToolsGroupView: View {
         if let active = toolCalls.last(where: { $0.status == .running || $0.status == .awaitingApproval }) {
             return "正在\(active.displayTitle)..."
         }
+        let editedCount = toolCalls.filter { $0.toolName == "edit_file" || $0.toolName == "write_file" }.count
+        let otherCount = toolCalls.count - editedCount
+        if editedCount > 0 && otherCount > 0 {
+            return "修改了 \(editedCount) 个文件，调用了 \(otherCount) 个工具"
+        }
+        if editedCount > 0 {
+            return "修改了 \(editedCount) 个文件"
+        }
         if toolCalls.count == 1, let first = toolCalls.first {
             return first.displayTitle
         }
-        return "执行了 \(toolCalls.count) 个工具"
+        return "调用了 \(toolCalls.count) 个工具"
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
+            // Borderless Inline Summary Row (EXACT Kettu Screen 3!)
             Button(action: {
-                withAnimation(.easeInOut(duration: 0.18)) {
+                withAnimation(.easeInOut(duration: 0.16)) {
                     userExpanded.toggle()
                 }
             }) {
-                HStack(spacing: 7) {
-                    if hasActiveTool {
-                        ProgressView().scaleEffect(0.62)
-                    } else if hasFailure {
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundColor(PGTheme.accentRose)
-                    } else {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundColor(PGTheme.accentEmerald)
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(PGTheme.faintText)
+
+                    HStack(spacing: 3) {
+                        ForEach(uniqueIcons, id: \.self) { icon in
+                            Image(systemName: icon)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(hasActiveTool ? PGTheme.foxOrange : PGTheme.tertiaryText)
+                        }
                     }
 
                     Text(summaryHeadline)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(PGTheme.primaryText)
+                        .font(.system(size: 13))
+                        .foregroundColor(PGTheme.secondaryText)
                         .lineLimit(1)
 
-                    if let diffBadge = summaryDiffBadge {
-                        Text(diffBadge)
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(PGTheme.accentEmerald)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(PGTheme.accentEmerald.opacity(0.13))
-                            .cornerRadius(4)
+                    if let diff = summaryDiff {
+                        diffTokens(diff)
                     }
-
-                    Spacer()
 
                     if let dur = totalDurationText {
                         Text(dur)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(PGTheme.secondaryText)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundColor(PGTheme.faintText)
                     }
 
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(PGTheme.secondaryText)
+                    Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(PGTheme.elevatedSurface)
-                .cornerRadius(10)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(PGTheme.subtleBorder, lineWidth: 1)
-                )
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
+            // Expanded Kettu Thread Rail with Individual Tool Steps
             if isExpanded {
-                VStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     ForEach(toolCalls) { tc in
-                        ToolCallCardView(record: tc)
+                        ToolCallRailRow(record: tc)
                     }
                 }
+                .padding(.leading, 12)
+                .overlay(
+                    Rectangle()
+                        .fill(PGTheme.threadRail.opacity(0.45))
+                        .frame(width: 1.5),
+                    alignment: .leading
+                )
                 .padding(.leading, 4)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func diffTokens(_ summary: String) -> some View {
+        let parts = summary.split(separator: " ").map(String.init)
+        HStack(spacing: 4) {
+            ForEach(parts, id: \.self) { part in
+                Text(part)
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(
+                        part.hasPrefix("+") ? PGTheme.accentEmerald
+                        : (part.hasPrefix("-") ? PGTheme.dangerStrong : PGTheme.tertiaryText)
+                    )
             }
         }
     }
 }
 
-// MARK: - Tool Call Accordion Card (with Inline Diff Preview)
+// MARK: - Individual Tool Step Row on the Thread Rail
 
-private struct ToolCallCardView: View {
+private struct ToolCallRailRow: View {
     let record: ToolCallRecord
     @State private var expanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button(action: {
-                withAnimation(.easeInOut(duration: 0.18)) {
+                withAnimation(.easeInOut(duration: 0.16)) {
                     expanded.toggle()
                 }
             }) {
-                HStack(spacing: 8) {
-                    Image(systemName: record.iconName)
-                        .font(.system(size: 13))
-                        .foregroundColor(statusColor)
+                HStack(spacing: 7) {
+                    statusDot
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 5) {
-                            Text(record.displayTitle)
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundColor(PGTheme.primaryText)
-                            if let summary = record.diffSummary {
-                                Text(summary)
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundColor(PGTheme.accentEmerald)
-                            }
-                        }
-                        Text(record.toolName)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(PGTheme.secondaryText)
-                    }
+                    Text(record.displayTitle)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(PGTheme.primaryText)
+                        .lineLimit(1)
+
+                    Text(record.toolName)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(PGTheme.faintText)
+                        .lineLimit(1)
 
                     Spacer()
 
                     if let dur = record.durationText {
                         Text(dur)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(PGTheme.secondaryText)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(PGTheme.faintText)
                     }
 
-                    statusBadge
-
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 10))
-                        .foregroundColor(PGTheme.secondaryText)
+                        .font(.system(size: 9.5))
+                        .foregroundColor(PGTheme.faintText)
                 }
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
+            // Auto-surface compact diff preview when present and expanded
             if expanded {
                 VStack(alignment: .leading, spacing: 6) {
                     if let diff = record.diffPreview, !diff.isEmpty {
-                        DiffPreviewView(diffText: diff, summary: record.diffSummary, maxHeight: 170)
+                        DiffPreviewView(diffText: diff, summary: record.diffSummary, maxHeight: 165)
                     }
 
-                    Text("参数")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(PGTheme.secondaryText)
                     Text(AgentToolRegistry.shared.prettyJSON(record.argumentsJSON))
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(PGTheme.primaryText)
-                        .padding(8)
+                        .foregroundColor(PGTheme.secondaryText)
+                        .padding(9)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(PGTheme.canvasBackground)
-                        .cornerRadius(6)
+                        .background(PGTheme.codeBackground)
+                        .cornerRadius(10)
 
                     if !record.output.isEmpty {
-                        Text("返回结果")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(PGTheme.secondaryText)
                         ScrollView {
                             Text(String(record.output.prefix(2500)))
                                 .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(record.isError ? PGTheme.accentRose : PGTheme.primaryText)
+                                .foregroundColor(record.isError ? PGTheme.dangerStrong : PGTheme.codeText)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxHeight: 160)
-                        .padding(8)
-                        .background(PGTheme.canvasBackground)
-                        .cornerRadius(6)
+                        .frame(maxHeight: 150)
+                        .padding(9)
+                        .background(PGTheme.codeBackground)
+                        .cornerRadius(10)
                     }
                 }
-                .padding(.top, 4)
+            } else if let diff = record.diffPreview, !diff.isEmpty {
+                // Keep a crisp collapsed diff badge visible inline
+                DiffPreviewView(diffText: diff, summary: record.diffSummary, maxHeight: 110)
             }
-        }
-        .padding(10)
-        .background(PGTheme.elevatedSurface)
-        .cornerRadius(10)
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(statusColor.opacity(0.28), lineWidth: 1)
-        )
-    }
-
-    private var statusColor: Color {
-        switch record.status {
-        case .running: return PGTheme.accentCyan
-        case .awaitingApproval: return PGTheme.accentAmber
-        case .completed: return PGTheme.accentEmerald
-        case .failed, .rejected: return PGTheme.accentRose
         }
     }
 
     @ViewBuilder
-    private var statusBadge: some View {
+    private var statusDot: some View {
         switch record.status {
         case .running:
-            ProgressView().scaleEffect(0.65)
+            ProgressView().scaleEffect(0.58).frame(width: 12, height: 12)
         case .awaitingApproval:
-            Text("待确认")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundColor(PGTheme.accentAmber)
+            Circle().fill(PGTheme.attentionDot).frame(width: 7, height: 7)
         case .completed:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 13))
-                .foregroundColor(PGTheme.accentEmerald)
-        case .failed:
-            Image(systemName: "exclamationmark.circle.fill")
-                .font(.system(size: 13))
-                .foregroundColor(PGTheme.accentRose)
-        case .rejected:
-            Text("已拒绝")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundColor(PGTheme.accentRose)
+            Circle().fill(PGTheme.accentEmerald).frame(width: 7, height: 7)
+        case .failed, .rejected:
+            Circle().fill(PGTheme.dangerStrong).frame(width: 7, height: 7)
         }
     }
 }
