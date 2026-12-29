@@ -202,7 +202,8 @@ final class OpenAIClient {
         profile: ProviderProfile,
         instructions: String?,
         inputItems: [[String: Any]],
-        toolsPayload: [[String: Any]]?
+        toolsPayload: [[String: Any]]?,
+        requireCompletedResponse: Bool = false
     ) -> AsyncThrowingStream<LLMStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -292,13 +293,15 @@ final class OpenAIClient {
                                 try await performStreamingRequest(
                                     request: request,
                                     continuation: continuation,
-                                    state: attemptState
+                                    state: attemptState,
+                                    requireCompletedResponse: requireCompletedResponse
                                 )
                             } else {
                                 try await performNonStreamingRequest(
                                     request: request,
                                     continuation: continuation,
-                                    state: attemptState
+                                    state: attemptState,
+                                    requireCompletedResponse: requireCompletedResponse
                                 )
                             }
                             break
@@ -338,7 +341,8 @@ final class OpenAIClient {
     private func performStreamingRequest(
         request: URLRequest,
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation,
-        state: StreamAttemptState
+        state: StreamAttemptState,
+        requireCompletedResponse: Bool
     ) async throws {
         let lineStream = AsyncThrowingStream<String, Error> { lineContinuation in
             let config = makeSessionConfiguration(timeoutRequest: 300, timeoutResource: 900)
@@ -363,8 +367,13 @@ final class OpenAIClient {
         var receivedAnyToolCall = false
         var lastRawSnippet = ""
         var sawStreamDone = false
+        var responseCompleted = false
 
-        func processEventPayload(_ payloadString: String, eventName: String) throws {
+        func parseObject(_ text: String) -> [String: Any]? {
+            try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+        }
+
+        func processEventPayload(_ payloadString: String, eventName: String, parsed: [String: Any]? = nil) throws {
             let trimmedPayload = payloadString.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedPayload.isEmpty else { return }
             lastRawSnippet = String(trimmedPayload.prefix(240))
@@ -374,8 +383,7 @@ final class OpenAIClient {
                 return
             }
 
-            guard let jsonData = trimmedPayload.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+            guard let json = parsed ?? parseObject(trimmedPayload) else {
                 return
             }
 
@@ -579,6 +587,7 @@ final class OpenAIClient {
                 throw OpenAIClientError.httpError(400, msg)
 
             case "response.completed", "response.incomplete":
+                responseCompleted = eventType == "response.completed"
                 if !receivedAnyText && !receivedAnyToolCall,
                    let resp = json["response"] as? [String: Any] {
                     let emitted = emitEventsFromResponseObject(resp, to: continuation)
@@ -590,6 +599,7 @@ final class OpenAIClient {
             default:
                 // Fallback if server returned a full non-streamed Responses JSON directly
                 if json["output"] != nil && !receivedAnyText && !receivedAnyToolCall {
+                    responseCompleted = json["status"] as? String == "completed"
                     let emitted = emitEventsFromResponseObject(json, to: continuation)
                     if emitted.text { receivedAnyText = true; state.emittedOutput = true }
                     if emitted.reasoning { receivedAnyReasoning = true; state.emittedOutput = true }
@@ -644,11 +654,10 @@ final class OpenAIClient {
                     break
                 }
                 if pendingDataLines.isEmpty && dataPart.hasPrefix("{") && dataPart.hasSuffix("}"),
-                   let d = dataPart.data(using: .utf8),
-                   (try? JSONSerialization.jsonObject(with: d)) != nil {
+                   let parsed = parseObject(dataPart) {
                     let evName = currentEventName
                     currentEventName = ""
-                    try processEventPayload(dataPart, eventName: evName)
+                    try processEventPayload(dataPart, eventName: evName, parsed: parsed)
                 } else {
                     pendingDataLines.append(dataPart)
                 }
@@ -664,6 +673,9 @@ final class OpenAIClient {
         // Flush any remaining buffered SSE lines on stream EOF
         try flushPendingEvent()
 
+        if requireCompletedResponse && !responseCompleted {
+            throw OpenAIClientError.invalidResponse("未收到完整的响应，已保留原对话。")
+        }
         let emittedAnything = receivedAnyText || receivedAnyReasoning || receivedAnyToolCall
         if !emittedAnything {
             throw OpenAIClientError.emptyStreamResponse(lastRawSnippet)
@@ -675,7 +687,8 @@ final class OpenAIClient {
     private func performNonStreamingRequest(
         request: URLRequest,
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation,
-        state: StreamAttemptState
+        state: StreamAttemptState,
+        requireCompletedResponse: Bool
     ) async throws {
         let config = makeSessionConfiguration(timeoutRequest: 300, timeoutResource: 900)
         let session = URLSession(configuration: config)
@@ -695,6 +708,9 @@ final class OpenAIClient {
         }
         if let err = json["error"] as? [String: Any], let msg = err["message"] as? String {
             throw OpenAIClientError.httpError(400, msg)
+        }
+        if requireCompletedResponse, (json["status"] as? String) != "completed" {
+            throw OpenAIClientError.invalidResponse("未收到完整的响应，已保留原对话。")
         }
         let emitted = emitEventsFromResponseObject(json, to: continuation)
         let any = emitted.text || emitted.reasoning || emitted.toolCall

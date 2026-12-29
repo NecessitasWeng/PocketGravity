@@ -10,12 +10,10 @@ struct ChatView: View {
     @State private var showSessionDrawer = false
     @State private var showPhotoPicker = false
     @State private var isPlanExpanded = true
-
-    private var visibleMessages: [ChatMessage] {
-        engine.activeSession.messages.filter { $0.role == .user || $0.role == .assistant }
-    }
+    @State private var lastAutoScrollTime: TimeInterval = 0
 
     var body: some View {
+        let visibleMessages = engine.activeSession.messages.filter { $0.role == .user || $0.role == .assistant }
         NavigationView {
             VStack(spacing: 0) {
                 // Live Focus + Plan Checklist Header
@@ -35,8 +33,7 @@ struct ChatView: View {
                         Spacer()
                         if !engine.isRunning && !visibleMessages.isEmpty {
                             Button(action: {
-                                engine.bannerError = nil
-                                engine.regenerateLastResponse()
+                                engine.retryLastOperation()
                             }) {
                                 Text("重试")
                                     .font(.system(size: 11.5, weight: .semibold))
@@ -73,6 +70,7 @@ struct ChatView: View {
                                         isLastAssistant: msg.id == visibleMessages.last?.id && msg.role == .assistant && !engine.isRunning,
                                         onRegenerate: { engine.regenerateLastResponse() }
                                     )
+                                    .equatable()
                                     .id(msg.id)
                                 }
                                 Color.clear.frame(height: 8).id("BOTTOM_ANCHOR")
@@ -92,7 +90,11 @@ struct ChatView: View {
                     }
                     .onChange(of: visibleMessages.last?.content) { _ in
                         if engine.isRunning {
-                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                            let now = ProcessInfo.processInfo.systemUptime
+                            if now - lastAutoScrollTime >= 0.14 {
+                                lastAutoScrollTime = now
+                                proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                            }
                         }
                     }
                 }
@@ -149,10 +151,11 @@ struct ChatView: View {
                             }
                         }
 
-                        if !engine.isRunning && engine.activeSession.messages.count >= 4 {
+                        if !engine.isRunning && engine.canCompactSession {
                             Section(header: Text("上下文管理")) {
                                 Button(action: { engine.compactCurrentSession() }) {
-                                    Label("压缩历史上下文 (/compact)", systemImage: "arrow.down.right.and.arrow.up.left")
+                                    let usageSuffix = engine.lastContextUsagePercent > 0 ? " (约 \(engine.lastContextUsagePercent)%)" : ""
+                                    Label("压缩历史上下文 (/compact)\(usageSuffix)", systemImage: "arrow.down.right.and.arrow.up.left")
                                 }
                             }
                         }
@@ -456,8 +459,7 @@ struct ChatView: View {
                     HStack(spacing: 8) {
                         ForEach(pendingAttachments) { att in
                             ZStack(alignment: .topTrailing) {
-                                if let data = Data(base64Encoded: att.base64Data),
-                                   let uiImg = UIImage(data: data) {
+                                if let uiImg = AttachmentStore.shared.cachedImage(for: att) {
                                     Image(uiImage: uiImg)
                                         .resizable()
                                         .scaledToFill()
@@ -565,13 +567,17 @@ struct ChatView: View {
 
 // MARK: - Message Row View
 
-private struct MessageRowView: View {
+private struct MessageRowView: View, Equatable {
     let message: ChatMessage
     let isLastAssistant: Bool
     let onRegenerate: () -> Void
 
     @State private var showReasoning = false
     @State private var copied = false
+
+    static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
+        lhs.message == rhs.message && lhs.isLastAssistant == rhs.isLastAssistant
+    }
 
     var body: some View {
         if message.role == .user {
@@ -588,8 +594,7 @@ private struct MessageRowView: View {
                 if !message.attachments.isEmpty {
                     HStack(spacing: 6) {
                         ForEach(message.attachments) { att in
-                            if let data = Data(base64Encoded: att.base64Data),
-                               let uiImg = UIImage(data: data) {
+                            if let uiImg = AttachmentStore.shared.cachedImage(for: att) {
                                 Image(uiImage: uiImg)
                                     .resizable()
                                     .scaledToFill()
@@ -665,7 +670,7 @@ private struct MessageRowView: View {
 
             // Rendered Markdown Content
             if !message.content.isEmpty {
-                MarkdownRendererView(text: message.content)
+                MarkdownRendererView(text: message.content, isStreaming: message.isStreaming)
             } else if message.isStreaming && message.toolCalls.isEmpty && message.reasoning.isEmpty {
                 Text("正在等待模型响应...")
                     .font(.caption)

@@ -14,12 +14,15 @@ final class AgentEngine: ObservableObject {
     @Published var isRunning: Bool = false
     @Published var liveFocusText: String = ""
     @Published var currentStepIndex: Int = 0
+    @Published var lastContextUsagePercent: Int = 0
     @Published var pendingApproval: PendingToolApproval?
     @Published var bannerError: String?
 
     @Published var workspaces: [String] = ["Default"]
     @Published var currentWorkspaceFiles: [WorkspaceFileEntry] = []
 
+    private enum Operation { case reply, compact }
+    private var lastOperation: Operation = .reply
     private var runTask: Task<Void, Never>?
     private var approvalContinuation: CheckedContinuation<Bool, Never>?
     private var cancellables = Set<AnyCancellable>()
@@ -57,6 +60,20 @@ final class AgentEngine: ObservableObject {
                 self?.handleDidBecomeActive()
             }
             .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { _ in
+                StorageService.shared.flushSync()
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { _ in
+                StorageService.shared.flushSync()
+            }
+            .store(in: &cancellables)
     }
 
     private func handleDidBecomeActive() {
@@ -85,7 +102,7 @@ final class AgentEngine: ObservableObject {
         get { sessions[activeSessionIndex] }
         set {
             sessions[activeSessionIndex] = newValue
-            persistSessions()
+            persistSession(newValue)
         }
     }
 
@@ -102,7 +119,8 @@ final class AgentEngine: ObservableObject {
         let session = ConversationSession(title: "新对话", workspaceName: ws, mode: m)
         sessions.insert(session, at: 0)
         activeSessionID = session.id
-        persistSessions()
+        lastContextUsagePercent = 0
+        persistSession(session, immediate: true)
         refreshWorkspaceData()
     }
 
@@ -110,6 +128,7 @@ final class AgentEngine: ObservableObject {
         guard sessions.contains(where: { $0.id == id }) else { return }
         stopGenerating()
         activeSessionID = id
+        lastContextUsagePercent = 0
         refreshWorkspaceData()
     }
 
@@ -117,15 +136,23 @@ final class AgentEngine: ObservableObject {
         if activeSessionID == id {
             stopGenerating()
         }
+        if let removed = sessions.first(where: { $0.id == id }) {
+            AttachmentStore.shared.deleteAttachments(in: removed)
+        }
         sessions.removeAll { $0.id == id }
         if sessions.isEmpty {
             let fresh = ConversationSession(title: "新对话", workspaceName: "Default", mode: .agent)
             sessions = [fresh]
             activeSessionID = fresh.id
-        } else if !sessions.contains(where: { $0.id == activeSessionID }) {
-            activeSessionID = sessions[0].id
+            StorageService.shared.scheduleDeleteSession(id, orderedIDs: sessions.map { $0.id })
+            persistSession(fresh, immediate: true)
+        } else {
+            if !sessions.contains(where: { $0.id == activeSessionID }) {
+                activeSessionID = sessions[0].id
+            }
+            StorageService.shared.scheduleDeleteSession(id, orderedIDs: sessions.map { $0.id })
         }
-        persistSessions()
+        lastContextUsagePercent = 0
         refreshWorkspaceData()
     }
 
@@ -133,7 +160,7 @@ final class AgentEngine: ObservableObject {
         let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
         sessions[idx].title = trimmed
-        persistSessions()
+        persistSession(sessions[idx])
     }
 
     func setActiveMode(_ mode: AgentMode) {
@@ -163,7 +190,10 @@ final class AgentEngine: ObservableObject {
     }
 
     func exportActiveSessionMarkdown() -> String {
-        let session = activeSession
+        sessionMarkdown(activeSession)
+    }
+
+    private func sessionMarkdown(_ session: ConversationSession) -> String {
         var lines: [String] = [
             "# \(session.title)",
             "- 工作区：\(session.workspaceName)",
@@ -354,36 +384,65 @@ final class AgentEngine: ObservableObject {
         startAgentLoop()
     }
 
+    func retryLastOperation() {
+        if lastOperation == .compact {
+            compactCurrentSession()
+        } else {
+            regenerateLastResponse()
+        }
+    }
+
     func stopGenerating() {
         pendingForegroundResumeSessionID = nil
-        runTask?.cancel()
-        runTask = nil
+        bannerError = nil
+        guard let task = runTask else { return }
+        task.cancel()
         if let cont = approvalContinuation {
             approvalContinuation = nil
             pendingApproval = nil
             cont.resume(returning: false)
         }
+        finishRun()
+    }
+
+    // 取消时由 stopGenerating 同步收尾，旧任务恢复后不能再清理新任务。
+    private func finishRun() {
+        runTask = nil
         isRunning = false
         liveFocusText = ""
         currentStepIndex = 0
+        if lastOperation == .reply {
+            finishPendingMessage()
+            persistSessions()
+            refreshWorkspaceData()
+        }
         BackgroundExecutionManager.shared.endExecution()
-        finalizeStreamingFlags()
+    }
+
+    var canCompactSession: Bool {
+        let messages = activeSession.messages
+        return messages.count >= 4 && messages.dropFirst().contains(where: { $0.role == .user })
     }
 
     /// Compacts long conversation history using the active model into a structured handoff summary,
     /// freeing context window and preventing context rot on mobile.
     func compactCurrentSession() {
         guard !isRunning else { return }
-        let session = activeSession
-        guard session.messages.count >= 4 else {
-            bannerError = "当前对话较短，暂无需压缩上下文。"
+        lastOperation = .compact
+        var history = activeSession
+        guard history.messages.count >= 4,
+              let lastUser = history.messages.lastIndex(where: { $0.role == .user }),
+              lastUser > 0 else {
+            bannerError = "当前对话暂无可压缩的历史轮次。"
             return
         }
 
-        let sessionID = activeSessionID
+        let sessionID = history.id
+        history.messages.removeSubrange(lastUser...)
         let profile = activeProfile
         let currentSettings = settings
 
+        pendingForegroundResumeSessionID = nil
         bannerError = nil
         isRunning = true
         currentStepIndex = 0
@@ -391,15 +450,15 @@ final class AgentEngine: ObservableObject {
         BackgroundExecutionManager.shared.beginExecution(keepAliveAudio: currentSettings.keepAliveInBackground)
 
         runTask = Task { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, !Task.isCancelled else { return }
             defer {
-                self.isRunning = false
-                self.liveFocusText = ""
-                BackgroundExecutionManager.shared.endExecution()
-                self.persistSessions()
+                if !Task.isCancelled { self.finishRun() }
             }
 
-            let transcript = self.exportActiveSessionMarkdown()
+            let transcript = self.sessionMarkdown(history)
+            let excerpt = transcript.count <= 24_000
+                ? transcript
+                : "\(transcript.prefix(8_000))\n…中间内容已省略…\n\(transcript.suffix(16_000))"
             let compactPrompt = """
             请将以下历史对话压缩为一份精炼、高信息密度的结构化上下文交接摘要（中文，控制在 800 字以内），用于后续 Agent 继续工作：
             1. 用户的核心目标与约束偏好
@@ -408,7 +467,7 @@ final class AgentEngine: ObservableObject {
             4. 尚未完成的待办或下一步建议
 
             --- 历史记录 ---
-            \(String(transcript.prefix(24000)))
+            \(excerpt)
             """
 
             let inputItems: [[String: Any]] = [
@@ -425,10 +484,11 @@ final class AgentEngine: ObservableObject {
                     profile: profile,
                     instructions: "你是上下文压缩器，只输出干净的结构化摘要，不废话、不编造未出现的信息。",
                     inputItems: inputItems,
-                    toolsPayload: nil
+                    toolsPayload: nil,
+                    requireCompletedResponse: true
                 )
                 for try await event in stream {
-                    if Task.isCancelled { break }
+                    if Task.isCancelled { return }
                     if case .content(let chunk) = event {
                         summary += chunk
                     }
@@ -436,28 +496,36 @@ final class AgentEngine: ObservableObject {
             } catch is CancellationError {
                 return
             } catch {
+                guard !Task.isCancelled else { return }
                 self.bannerError = "压缩上下文失败：\(OpenAIClient.detailedErrorDescription(error))"
                 return
             }
 
+            guard !Task.isCancelled,
+                  let sIdx = self.sessions.firstIndex(where: { $0.id == sessionID }) else { return }
             let cleaned = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty, let sIdx = self.sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+            guard !cleaned.isEmpty else {
+                self.bannerError = "未收到有效摘要，已保留原对话。"
+                return
+            }
 
-            // Preserve the most recent visible user/assistant exchange alongside the compacted summary
-            let tailVisible = Array(self.sessions[sIdx].messages.filter { $0.role == .user || $0.role == .assistant }.suffix(2))
+            // 保留最近一轮的提问、附件和完整的工具调用链。
             let summaryMsg = ChatMessage(
                 role: .assistant,
                 content: "📦 **历史上下文已压缩摘要**\n\n\(cleaned)"
             )
-            var newMessages: [ChatMessage] = [summaryMsg]
-            newMessages.append(contentsOf: tailVisible)
-            self.sessions[sIdx].messages = newMessages
+            let safeSplit = min(lastUser, self.sessions[sIdx].messages.count)
+            self.sessions[sIdx].messages.replaceSubrange(..<safeSplit, with: [summaryMsg])
             self.sessions[sIdx].updatedAt = Date()
+            self.lastContextUsagePercent = 0
+            self.persistSession(self.sessions[sIdx], immediate: true)
             self.triggerHaptic(.light)
         }
     }
 
     private func startAgentLoop() {
+        lastOperation = .reply
+        bannerError = nil
         let sessionID = activeSessionID
         let profile = activeProfile
         let currentSettings = settings
@@ -473,15 +541,9 @@ final class AgentEngine: ObservableObject {
         }
 
         runTask = Task { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, !Task.isCancelled else { return }
             defer {
-                self.isRunning = false
-                self.liveFocusText = ""
-                self.currentStepIndex = 0
-                BackgroundExecutionManager.shared.endExecution()
-                self.finalizeStreamingFlags()
-                self.persistSessions()
-                self.refreshWorkspaceData()
+                if !Task.isCancelled { self.finishRun() }
             }
 
             let maxSteps = max(1, min(30, currentSettings.maxAgentSteps))
@@ -511,7 +573,9 @@ final class AgentEngine: ObservableObject {
                 )
                 let inputItems = self.buildResponsesInputPayload(
                     session: self.sessions[sessionIdx],
-                    profile: profile
+                    profile: profile,
+                    instructionsLength: instructionsText.count,
+                    hasTools: toolsSchema != nil
                 )
 
                 let stepOutcome = await self.runSingleLLMStreamStep(
@@ -525,14 +589,13 @@ final class AgentEngine: ObservableObject {
                         : "Agent 正在整合工具结果（第 \(step)/\(maxSteps) 步）..."
                 )
 
-                guard stepOutcome.succeeded, let msgIdx = stepOutcome.messageIndex else {
+                guard !Task.isCancelled, stepOutcome.succeeded, let msgIdx = stepOutcome.messageIndex else {
                     break
                 }
 
                 let orderedCalls = stepOutcome.orderedToolCalls
-                if orderedCalls.isEmpty || Task.isCancelled {
-                    if !Task.isCancelled,
-                       let sIdx = self.sessions.firstIndex(where: { $0.id == sessionID }),
+                if orderedCalls.isEmpty {
+                    if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionID }),
                        msgIdx < self.sessions[sIdx].messages.count {
                         self.triggerHaptic(.light)
                         let preview = self.sessions[sIdx].messages[msgIdx].content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -557,6 +620,7 @@ final class AgentEngine: ObservableObject {
                     consecutiveToolFailures: &consecutiveToolFailures
                 )
 
+                guard !Task.isCancelled else { return }
                 self.persistSessions()
 
                 if step == maxSteps {
@@ -580,7 +644,9 @@ final class AgentEngine: ObservableObject {
                 let wrapUpInstructions = baseInstructions + "\n\n[Harness 收尾指令] 本轮已达到最大工具调用步数上限（\(maxSteps) 步），现在禁止再调用工具。请立即综合以上全部工具结果，向用户给出清晰、完整、有条理的最终回答与后续建议。"
                 let inputItems = self.buildResponsesInputPayload(
                     session: self.sessions[sessionIdx],
-                    profile: profile
+                    profile: profile,
+                    instructionsLength: wrapUpInstructions.count,
+                    hasTools: false
                 )
                 let finalOutcome = await self.runSingleLLMStreamStep(
                     sessionID: sessionID,
@@ -590,7 +656,7 @@ final class AgentEngine: ObservableObject {
                     toolsPayload: nil,
                     focusHint: "已达最大步数，正在汇总最终回答..."
                 )
-                if finalOutcome.succeeded,
+                if !Task.isCancelled, finalOutcome.succeeded,
                    let msgIdx = finalOutcome.messageIndex,
                    let sIdx = self.sessions.firstIndex(where: { $0.id == sessionID }),
                    msgIdx < self.sessions[sIdx].messages.count {
@@ -620,7 +686,7 @@ final class AgentEngine: ObservableObject {
         toolsPayload: [[String: Any]]?,
         focusHint: String
     ) async -> SingleStepStreamOutcome {
-        guard let sessionIdx = sessions.firstIndex(where: { $0.id == sessionID }) else {
+        guard !Task.isCancelled, let sessionIdx = sessions.firstIndex(where: { $0.id == sessionID }) else {
             return SingleStepStreamOutcome(succeeded: false, messageIndex: nil, orderedToolCalls: [])
         }
 
@@ -630,8 +696,34 @@ final class AgentEngine: ObservableObject {
         liveFocusText = focusHint
 
         var toolBuilders: [Int: (id: String, name: String, args: String)] = [:]
-        var rawContentAccumulator = ""
+        var thinkParser = IncrementalThinkParser()
         var explicitReasoningAccumulator = ""
+        var receivedAnyContent = false
+        var lastUIFlushTime: TimeInterval = 0
+        var hasDirtyText = false
+
+        func flushTextToUI(force: Bool) {
+            guard hasDirtyText || force else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if !force && (now - lastUIFlushTime) < 0.055 { return }
+            guard let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
+                  msgIdx < sessions[sIdx].messages.count else { return }
+
+            if force {
+                thinkParser.finish()
+            }
+            sessions[sIdx].messages[msgIdx].content = force ? thinkParser.trimmedVisible : thinkParser.visible
+            if !explicitReasoningAccumulator.isEmpty {
+                sessions[sIdx].messages[msgIdx].reasoning = explicitReasoningAccumulator
+            } else {
+                let parsedThought = force ? thinkParser.trimmedThought : thinkParser.thought
+                if !parsedThought.isEmpty {
+                    sessions[sIdx].messages[msgIdx].reasoning = parsedThought
+                }
+            }
+            lastUIFlushTime = now
+            hasDirtyText = false
+        }
 
         do {
             let stream = OpenAIClient.shared.streamResponse(
@@ -649,17 +741,17 @@ final class AgentEngine: ObservableObject {
                 switch event {
                 case .reasoning(let chunk):
                     explicitReasoningAccumulator += chunk
-                    sessions[sIdx].messages[msgIdx].reasoning = explicitReasoningAccumulator
+                    hasDirtyText = true
+                    flushTextToUI(force: false)
 
                 case .content(let chunk):
-                    rawContentAccumulator += chunk
-                    let split = Self.splitInlineThinkTags(rawContentAccumulator)
-                    sessions[sIdx].messages[msgIdx].content = split.visible
-                    if !split.thought.isEmpty && explicitReasoningAccumulator.isEmpty {
-                        sessions[sIdx].messages[msgIdx].reasoning = split.thought
-                    }
+                    receivedAnyContent = true
+                    thinkParser.append(chunk)
+                    hasDirtyText = true
+                    flushTextToUI(force: false)
 
                 case .toolCallDelta(let delta):
+                    flushTextToUI(force: true)
                     var builder = toolBuilders[delta.index] ?? (id: "call_\(UUID().uuidString.prefix(8))", name: "", args: "")
                     if let id = delta.id, !id.isEmpty { builder.id = id }
                     if let name = delta.name, !name.isEmpty { builder.name += name }
@@ -678,6 +770,7 @@ final class AgentEngine: ObservableObject {
                     sessions[sIdx].messages[msgIdx].toolCalls = liveRecords
 
                 case .toolCallComplete(let complete):
+                    flushTextToUI(force: true)
                     toolBuilders[complete.index] = (
                         id: complete.id,
                         name: complete.name,
@@ -698,15 +791,18 @@ final class AgentEngine: ObservableObject {
                     liveFocusText = "连接波动（\(reason)），正在自动重连 \(attempt)/\(maxAttempts)..."
 
                 case .finished:
-                    break
+                    flushTextToUI(force: true)
                 }
             }
-        } catch is CancellationError {
-            return SingleStepStreamOutcome(succeeded: false, messageIndex: msgIdx, orderedToolCalls: [])
+            flushTextToUI(force: true)
         } catch {
+            flushTextToUI(force: true)
+            if Task.isCancelled || error is CancellationError {
+                return SingleStepStreamOutcome(succeeded: false, messageIndex: nil, orderedToolCalls: [])
+            }
             let isTransient = OpenAIClient.isTransientNetworkInterruption(error)
             let inBg = BackgroundExecutionManager.shared.isInBackground
-            let noOutputYet = rawContentAccumulator.isEmpty && explicitReasoningAccumulator.isEmpty && toolBuilders.isEmpty
+            let noOutputYet = !receivedAnyContent && explicitReasoningAccumulator.isEmpty && toolBuilders.isEmpty
 
             if isTransient && inBg && noOutputYet {
                 if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
@@ -732,7 +828,8 @@ final class AgentEngine: ObservableObject {
             return SingleStepStreamOutcome(succeeded: false, messageIndex: msgIdx, orderedToolCalls: [])
         }
 
-        guard let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
+        guard !Task.isCancelled,
+              let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
               msgIdx < sessions[sIdx].messages.count else {
             return SingleStepStreamOutcome(succeeded: false, messageIndex: nil, orderedToolCalls: [])
         }
@@ -759,6 +856,7 @@ final class AgentEngine: ObservableObject {
         callSignatureCounts: inout [String: Int],
         consecutiveToolFailures: inout Int
     ) async {
+        guard !Task.isCancelled else { return }
         // Initialize all records upfront so cards render cleanly in order
         for (pos, call) in orderedCalls.enumerated() {
             let rec = ToolCallRecord(
@@ -843,6 +941,7 @@ final class AgentEngine: ObservableObject {
                         }
                         return collected
                     }
+                    guard !Task.isCancelled else { return }
                     for (pos, res) in parallelResults {
                         batchResults[pos] = res
                     }
@@ -931,6 +1030,7 @@ final class AgentEngine: ObservableObject {
                     argsJSON: record.argumentsJSON
                 )
 
+                guard !Task.isCancelled else { return }
                 if !approved {
                     record.status = .rejected
                     record.isError = true
@@ -955,6 +1055,7 @@ final class AgentEngine: ObservableObject {
                 settings: settings,
                 skills: skills
             )
+            guard !Task.isCancelled else { return }
 
             if result.isError {
                 consecutiveToolFailures += 1
@@ -1004,16 +1105,32 @@ final class AgentEngine: ObservableObject {
         sessions[sIdx].updatedAt = Date()
     }
 
-    private func finalizeStreamingFlags() {
-        for sIdx in sessions.indices {
-            for mIdx in sessions[sIdx].messages.indices where sessions[sIdx].messages[mIdx].isStreaming {
-                sessions[sIdx].messages[mIdx].isStreaming = false
-            }
+    private func finishPendingMessage() {
+        let index = activeSessionIndex
+        guard let last = sessions[index].messages.lastIndex(where: { $0.role == .assistant }) else { return }
+        var message = sessions[index].messages[last]
+        var changed = message.isStreaming
+        message.isStreaming = false
+        for position in message.toolCalls.indices {
+            let status = message.toolCalls[position].status
+            guard status == .running || status == .awaitingApproval else { continue }
+            message.toolCalls[position].status = .failed
+            message.toolCalls[position].isError = true
+            message.toolCalls[position].output = "任务已中断，未收到工具结果。"
+            message.toolCalls[position].finishedAt = Date()
+            changed = true
+        }
+        if changed {
+            sessions[index].messages[last] = message
         }
     }
 
+    private func persistSession(_ session: ConversationSession, immediate: Bool = false) {
+        StorageService.shared.scheduleSaveSession(session, orderedIDs: sessions.map { $0.id }, immediate: immediate)
+    }
+
     private func persistSessions() {
-        StorageService.shared.saveSessions(sessions)
+        persistSession(activeSession, immediate: false)
     }
 
     // MARK: - System Prompt & OpenAI Payload Builder
@@ -1106,31 +1223,77 @@ final class AgentEngine: ObservableObject {
         return parts.joined(separator: "\n\n")
     }
 
+    // MARK: - Dynamic Model-Aware Context Budget & Payload Builder
+
+    private static func estimatedContextCharCapacity(for profile: ProviderProfile) -> Int {
+        let model = profile.model.lowercased()
+        let base = profile.normalizedBaseURL.lowercased()
+        let isLocal = base.contains("localhost") || base.contains("127.0.0.1") || base.contains("192.168.") || base.contains("10.")
+
+        if model.contains("gemini-2.5") || model.contains("gemini-2.0") || model.contains("gemini-1.5") {
+            return 240_000
+        }
+        if model.contains("gpt-5") || model.contains("gpt-4.1") || model.contains("o3") || model.contains("o4")
+            || model.contains("claude-4") || model.contains("claude-3.7") || model.contains("claude-sonnet") || model.contains("claude-opus") {
+            return 180_000
+        }
+        if isLocal || model.contains(":3b") || model.contains(":7b") || model.contains(":8b") {
+            return 48_000
+        }
+        if model.contains("gpt-4o") || model.contains("deepseek") || model.contains("qwen") || model.contains("kimi") || model.contains("moonshot") || model.contains("glm") {
+            return 120_000
+        }
+        return 100_000
+    }
+
     private func buildResponsesInputPayload(
         session: ConversationSession,
-        profile: ProviderProfile
+        profile: ProviderProfile,
+        instructionsLength: Int = 2_000,
+        hasTools: Bool = true
     ) -> [[String: Any]] {
-        // Keep up to recent 60 messages and apply smart tiered tool-output aging + char budget (~90k chars)
-        var slice = Array(session.messages.suffix(60))
+        let totalCapacity = Self.estimatedContextCharCapacity(for: profile)
+        let outputReserve = min(max(4_000, profile.maxTokens * 2), totalCapacity / 4)
+        let toolSchemaReserve = hasTools ? 7_000 : 0
+        let inputBudget = max(24_000, totalCapacity - instructionsLength - outputReserve - toolSchemaReserve)
 
-        // Enforce ~90k total char budget by trimming oldest turns cleanly on .user boundaries
-        let maxTotalChars = 90_000
-        func estimateChars(_ msgs: [ChatMessage]) -> Int {
-            msgs.reduce(0) { sum, m in
-                sum + min(m.content.count, m.role == .tool ? 12_000 : 20_000) + 120
-            }
-        }
-        while slice.count > 6 && estimateChars(slice) > maxTotalChars {
-            if let nextUserIdx = slice.dropFirst().firstIndex(where: { $0.role == .user }) {
-                slice.removeSubrange(0..<nextUserIdx)
-            } else {
-                slice.removeFirst()
-            }
+        // Allow up to 80 recent messages, then dynamically trim on user-turn boundaries to fit inputBudget
+        let messages = Array(session.messages.suffix(80))
+        let userIndicesAll = messages.indices.filter { messages[$0].role == .user }
+        let fullFidelityUserStart = userIndicesAll.count >= 2 ? userIndicesAll[userIndicesAll.count - 2] : 0
+
+        // Calculate realistic message cost factoring in aged tool compaction
+        let rawCosts: [Int] = messages.enumerated().map { idx, msg in
+            let isAgedTool = msg.role == .tool && idx < fullFidelityUserStart
+            let cap = isAgedTool ? 1_200 : (msg.role == .tool ? 14_000 : 20_000)
+            let attCost = msg.attachments.count * 400
+            return min(msg.content.count, cap) + attCost + 120
         }
 
-        // Identify the start index of the most recent 2 user turns so older bulky tool outputs get compacted
-        let userIndices = slice.indices.filter { slice[$0].role == .user }
-        let fullFidelityThreshold = userIndices.count >= 2 ? userIndices[userIndices.count - 2] : 0
+        var totalCost = rawCosts.reduce(0, +)
+        var start = 0
+        while messages.count - start > 6 && totalCost > inputBudget {
+            let next = messages[(start + 1)...].firstIndex(where: { $0.role == .user }) ?? (start + 1)
+            totalCost -= rawCosts[start..<next].reduce(0, +)
+            start = next
+        }
+
+        let slice = Array(messages.dropFirst(start))
+        let usageRatio = Double(totalCost + instructionsLength + toolSchemaReserve) / Double(max(1, totalCapacity - outputReserve))
+        let usagePct = min(100, max(1, Int(usageRatio * 100.0)))
+        self.lastContextUsagePercent = usagePct
+
+        // Switch to tighter tool folding when context pressure exceeds 72%
+        let tightCompaction = usageRatio >= 0.72
+
+        let sliceUserIndices = slice.indices.filter { slice[$0].role == .user }
+        let fullFidelityThreshold = sliceUserIndices.count >= 2 ? sliceUserIndices[sliceUserIndices.count - 2] : 0
+
+        // Only send full Vision Base64 images for the most recent 2 user messages containing images
+        let imageUserIndices = slice.indices.filter {
+            slice[$0].role == .user && !slice[$0].attachments.isEmpty
+        }
+        let allowedFullImageIndices = Set(imageUserIndices.suffix(2))
 
         // Collect tool call IDs that actually have matching outputs inside this slice
         let availableOutputIDs: Set<String> = Set(slice.compactMap { msg in
@@ -1155,12 +1318,20 @@ final class AgentEngine: ObservableObject {
                 if !msg.content.isEmpty {
                     contentParts.append(["type": "input_text", "text": msg.content])
                 }
-                if !msg.attachments.isEmpty && profile.supportsVision {
+                if !msg.attachments.isEmpty {
+                    let includeFullImages = profile.supportsVision && allowedFullImageIndices.contains(idx)
                     for att in msg.attachments where att.kind == .image {
-                        contentParts.append([
-                            "type": "input_image",
-                            "image_url": "data:\(att.mimeType);base64,\(att.base64Data)"
-                        ])
+                        if includeFullImages, let b64 = AttachmentStore.shared.loadBase64Data(for: att) {
+                            contentParts.append([
+                                "type": "input_image",
+                                "image_url": "data:\(att.mimeType);base64,\(b64)"
+                            ])
+                        } else {
+                            contentParts.append([
+                                "type": "input_text",
+                                "text": "[历史图片附件：\(att.fileName)]"
+                            ])
+                        }
                     }
                 }
                 if !contentParts.isEmpty {
@@ -1192,7 +1363,7 @@ final class AgentEngine: ObservableObject {
             case .tool:
                 if let callID = msg.toolCallID, emittedCallIDs.contains(callID) {
                     let isAged = idx < fullFidelityThreshold
-                    let compactedOutput = Self.compactToolOutput(msg.content, isAged: isAged)
+                    let compactedOutput = Self.compactToolOutput(msg.content, isAged: isAged, tight: tightCompaction)
                     inputItems.append([
                         "type": "function_call_output",
                         "call_id": callID,
@@ -1205,52 +1376,27 @@ final class AgentEngine: ObservableObject {
         return inputItems
     }
 
-    private static func compactToolOutput(_ raw: String, isAged: Bool) -> String {
+    private static func compactToolOutput(_ raw: String, isAged: Bool, tight: Bool) -> String {
         if isAged {
-            guard raw.count > 1200 else { return raw }
-            let head = String(raw.prefix(700))
-            let tail = String(raw.suffix(300))
+            let maxAllowed = tight ? 500 : 1_200
+            guard raw.count > maxAllowed else { return raw }
+            let headLen = tight ? 280 : 700
+            let tailLen = tight ? 140 : 300
+            let head = String(raw.prefix(headLen))
+            let tail = String(raw.suffix(tailLen))
             return "\(head)\n\n...[已自动折叠历史工具输出，原文共 \(raw.count) 字符；如需完整内容请重新调用对应工具]...\n\n\(tail)"
         } else {
-            guard raw.count > 14_000 else { return raw }
-            let head = String(raw.prefix(11_000))
-            let tail = String(raw.suffix(2_000))
+            let maxAllowed = tight ? 9_000 : 14_000
+            guard raw.count > maxAllowed else { return raw }
+            let headLen = tight ? 7_000 : 11_000
+            let tailLen = tight ? 1_500 : 2_000
+            let head = String(raw.prefix(headLen))
+            let tail = String(raw.suffix(tailLen))
             return "\(head)\n\n...[输出过长已做首尾截取，原文共 \(raw.count) 字符]...\n\n\(tail)"
         }
     }
 
-    // MARK: - Inline <think> Parser & Haptics
-
-    private static func splitInlineThinkTags(_ raw: String) -> (thought: String, visible: String) {
-        guard raw.contains("<think>") else {
-            return ("", raw)
-        }
-        var thoughtParts: [String] = []
-        var visible = ""
-        var cursor = raw.startIndex
-
-        while cursor < raw.endIndex {
-            if let openRange = raw.range(of: "<think>", range: cursor..<raw.endIndex) {
-                visible += raw[cursor..<openRange.lowerBound]
-                if let closeRange = raw.range(of: "</think>", range: openRange.upperBound..<raw.endIndex) {
-                    thoughtParts.append(String(raw[openRange.upperBound..<closeRange.lowerBound]))
-                    cursor = closeRange.upperBound
-                } else {
-                    // Still streaming inside <think>
-                    thoughtParts.append(String(raw[openRange.upperBound..<raw.endIndex]))
-                    cursor = raw.endIndex
-                }
-            } else {
-                visible += raw[cursor..<raw.endIndex]
-                break
-            }
-        }
-
-        return (
-            thoughtParts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines),
-            visible.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
-    }
+    // MARK: - Haptics
 
     private func triggerHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
         guard settings.hapticsEnabled else { return }

@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-private enum MarkdownBlock: Identifiable {
+enum MarkdownBlock: Identifiable {
     case heading(id: Int, level: Int, text: String)
     case code(id: Int, language: String, content: String)
     case quote(id: Int, text: String)
@@ -22,22 +22,167 @@ private enum MarkdownBlock: Identifiable {
     }
 }
 
+private final class CachedMarkdownBlocks: NSObject {
+    let blocks: [MarkdownBlock]
+    init(_ blocks: [MarkdownBlock]) {
+        self.blocks = blocks
+    }
+}
+
+private final class MarkdownParseCache {
+    static let shared = MarkdownParseCache()
+
+    private let cache: NSCache<NSString, CachedMarkdownBlocks> = {
+        let c = NSCache<NSString, CachedMarkdownBlocks>()
+        c.countLimit = 256
+        return c
+    }()
+
+    func blocks(for text: String, useCache: Bool) -> [MarkdownBlock] {
+        if useCache, let hit = cache.object(forKey: text as NSString) {
+            return hit.blocks
+        }
+        let parsed = Self.parseBlocks(text)
+        if useCache && text.count <= 40_000 {
+            cache.setObject(CachedMarkdownBlocks(parsed), forKey: text as NSString)
+        }
+        return parsed
+    }
+
+    private static func parseBlocks(_ raw: String) -> [MarkdownBlock] {
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var blocks: [MarkdownBlock] = []
+        var nextID = 0
+        var idx = 0
+        var paragraphBuffer: [String] = []
+
+        func flushParagraph() {
+            guard !paragraphBuffer.isEmpty else { return }
+            let joined = paragraphBuffer.joined(separator: "\n")
+            blocks.append(.paragraph(id: nextID, text: joined))
+            nextID += 1
+            paragraphBuffer.removeAll()
+        }
+
+        while idx < lines.count {
+            let line = lines[idx]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            // Fenced code block
+            if trimmed.hasPrefix("```") {
+                flushParagraph()
+                let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                var codeLines: [String] = []
+                idx += 1
+                while idx < lines.count {
+                    if lines[idx].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                        idx += 1
+                        break
+                    }
+                    codeLines.append(lines[idx])
+                    idx += 1
+                }
+                blocks.append(.code(id: nextID, language: lang, content: codeLines.joined(separator: "\n")))
+                nextID += 1
+                continue
+            }
+
+            if trimmed.isEmpty {
+                flushParagraph()
+                idx += 1
+                continue
+            }
+
+            // Divider
+            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                flushParagraph()
+                blocks.append(.divider(id: nextID))
+                nextID += 1
+                idx += 1
+                continue
+            }
+
+            // Heading
+            if trimmed.hasPrefix("### ") {
+                flushParagraph()
+                blocks.append(.heading(id: nextID, level: 3, text: String(trimmed.dropFirst(4))))
+                nextID += 1
+                idx += 1
+                continue
+            } else if trimmed.hasPrefix("## ") {
+                flushParagraph()
+                blocks.append(.heading(id: nextID, level: 2, text: String(trimmed.dropFirst(3))))
+                nextID += 1
+                idx += 1
+                continue
+            } else if trimmed.hasPrefix("# ") {
+                flushParagraph()
+                blocks.append(.heading(id: nextID, level: 1, text: String(trimmed.dropFirst(2))))
+                nextID += 1
+                idx += 1
+                continue
+            }
+
+            // Blockquote
+            if trimmed.hasPrefix("> ") {
+                flushParagraph()
+                blocks.append(.quote(id: nextID, text: String(trimmed.dropFirst(2))))
+                nextID += 1
+                idx += 1
+                continue
+            }
+
+            // Unordered list
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                flushParagraph()
+                blocks.append(.listItem(id: nextID, bullet: "•", text: String(trimmed.dropFirst(2))))
+                nextID += 1
+                idx += 1
+                continue
+            }
+
+            // Ordered list (e.g. "1. item")
+            if let dotRange = trimmed.range(of: ". "),
+               dotRange.lowerBound > trimmed.startIndex,
+               trimmed[..<dotRange.lowerBound].allSatisfy({ $0.isNumber }) {
+                flushParagraph()
+                let num = String(trimmed[..<dotRange.lowerBound]) + "."
+                let rest = String(trimmed[dotRange.upperBound...])
+                blocks.append(.listItem(id: nextID, bullet: num, text: rest))
+                nextID += 1
+                idx += 1
+                continue
+            }
+
+            paragraphBuffer.append(line)
+            idx += 1
+        }
+
+        flushParagraph()
+        return blocks
+    }
+}
+
 struct HTMLPreviewPayload: Identifiable {
     let id = UUID()
     let title: String
     let html: String
 }
 
-/// Native iOS 15 SwiftUI Markdown renderer with fenced code blocks, 1-tap copy,
-/// live HTML Artifact preview button, and iOS 15 `AttributedString(markdown:)` inline styling.
+/// Native iOS 15 SwiftUI Markdown renderer with NSCache-backed block caching,
+/// fenced code blocks, 1-tap copy, and live HTML Artifact preview.
 struct MarkdownRendererView: View {
     let text: String
+    var isStreaming: Bool = false
+
     @State private var copiedBlockID: Int?
     @State private var htmlPreview: HTMLPreviewPayload?
 
     var body: some View {
+        let blocks = MarkdownParseCache.shared.blocks(for: text, useCache: !isStreaming)
+
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(parseBlocks(text)) { block in
+            ForEach(blocks) { block in
                 switch block {
                 case .heading(_, let level, let content):
                     inlineMarkdownText(content)
@@ -168,6 +313,10 @@ struct MarkdownRendererView: View {
     }
 
     private func inlineMarkdownText(_ raw: String) -> Text {
+        // Fast path: skip expensive AttributedString Markdown parser when line has no inline markup characters
+        if !raw.contains("*") && !raw.contains("`") && !raw.contains("[") && !raw.contains("_") && !raw.contains("~") {
+            return Text(raw)
+        }
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace
         )
@@ -175,118 +324,5 @@ struct MarkdownRendererView: View {
             return Text(attr)
         }
         return Text(raw)
-    }
-
-    private func parseBlocks(_ raw: String) -> [MarkdownBlock] {
-        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        var blocks: [MarkdownBlock] = []
-        var nextID = 0
-        var idx = 0
-        var paragraphBuffer: [String] = []
-
-        func flushParagraph() {
-            guard !paragraphBuffer.isEmpty else { return }
-            let joined = paragraphBuffer.joined(separator: "\n")
-            blocks.append(.paragraph(id: nextID, text: joined))
-            nextID += 1
-            paragraphBuffer.removeAll()
-        }
-
-        while idx < lines.count {
-            let line = lines[idx]
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-
-            // Fenced code block
-            if trimmed.hasPrefix("```") {
-                flushParagraph()
-                let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                var codeLines: [String] = []
-                idx += 1
-                while idx < lines.count {
-                    if lines[idx].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-                        idx += 1
-                        break
-                    }
-                    codeLines.append(lines[idx])
-                    idx += 1
-                }
-                blocks.append(.code(id: nextID, language: lang, content: codeLines.joined(separator: "\n")))
-                nextID += 1
-                continue
-            }
-
-            if trimmed.isEmpty {
-                flushParagraph()
-                idx += 1
-                continue
-            }
-
-            // Divider
-            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-                flushParagraph()
-                blocks.append(.divider(id: nextID))
-                nextID += 1
-                idx += 1
-                continue
-            }
-
-            // Heading
-            if trimmed.hasPrefix("### ") {
-                flushParagraph()
-                blocks.append(.heading(id: nextID, level: 3, text: String(trimmed.dropFirst(4))))
-                nextID += 1
-                idx += 1
-                continue
-            } else if trimmed.hasPrefix("## ") {
-                flushParagraph()
-                blocks.append(.heading(id: nextID, level: 2, text: String(trimmed.dropFirst(3))))
-                nextID += 1
-                idx += 1
-                continue
-            } else if trimmed.hasPrefix("# ") {
-                flushParagraph()
-                blocks.append(.heading(id: nextID, level: 1, text: String(trimmed.dropFirst(2))))
-                nextID += 1
-                idx += 1
-                continue
-            }
-
-            // Blockquote
-            if trimmed.hasPrefix("> ") {
-                flushParagraph()
-                blocks.append(.quote(id: nextID, text: String(trimmed.dropFirst(2))))
-                nextID += 1
-                idx += 1
-                continue
-            }
-
-            // Unordered list
-            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
-                flushParagraph()
-                blocks.append(.listItem(id: nextID, bullet: "•", text: String(trimmed.dropFirst(2))))
-                nextID += 1
-                idx += 1
-                continue
-            }
-
-            // Ordered list (e.g. "1. item")
-            if let dotRange = trimmed.range(of: ". "),
-               dotRange.lowerBound > trimmed.startIndex,
-               trimmed[..<dotRange.lowerBound].allSatisfy({ $0.isNumber }) {
-                flushParagraph()
-                let num = String(trimmed[..<dotRange.lowerBound]) + "."
-                let rest = String(trimmed[dotRange.upperBound...])
-                blocks.append(.listItem(id: nextID, bullet: num, text: rest))
-                nextID += 1
-                idx += 1
-                continue
-            }
-
-            paragraphBuffer.append(line)
-            idx += 1
-        }
-
-        flushParagraph()
-        return blocks
     }
 }

@@ -41,11 +41,15 @@ struct PhotoPickerView: UIViewControllerRepresentable {
                 guard let image = object as? UIImage else { return }
                 let resized = Self.downscale(image: image, maxDimension: 1280)
                 guard let jpeg = resized.jpegData(compressionQuality: 0.78) else { return }
+                let attID = UUID()
+                let savedPath = AttachmentStore.shared.saveImageData(jpeg, id: attID, fileExtension: "jpg")
                 let att = MessageAttachment(
+                    id: attID,
                     kind: .image,
                     fileName: "image_\(Int(Date().timeIntervalSince1970)).jpg",
                     mimeType: "image/jpeg",
-                    base64Data: jpeg.base64EncodedString()
+                    base64Data: savedPath == nil ? jpeg.base64EncodedString() : "",
+                    localRelativePath: savedPath
                 )
                 DispatchQueue.main.async {
                     self.parent.onImagePicked(att)

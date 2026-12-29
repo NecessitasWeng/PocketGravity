@@ -137,7 +137,38 @@ struct MessageAttachment: Identifiable, Codable, Equatable {
     var kind: AttachmentKind
     var fileName: String
     var mimeType: String
-    var base64Data: String
+    var base64Data: String = ""
+    var localRelativePath: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, fileName, mimeType, base64Data, localRelativePath
+    }
+
+    init(
+        id: UUID = UUID(),
+        kind: AttachmentKind,
+        fileName: String,
+        mimeType: String,
+        base64Data: String = "",
+        localRelativePath: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.base64Data = base64Data
+        self.localRelativePath = localRelativePath
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.kind = try c.decodeIfPresent(AttachmentKind.self, forKey: .kind) ?? .image
+        self.fileName = try c.decodeIfPresent(String.self, forKey: .fileName) ?? "attachment.jpg"
+        self.mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType) ?? "image/jpeg"
+        self.base64Data = try c.decodeIfPresent(String.self, forKey: .base64Data) ?? ""
+        self.localRelativePath = try c.decodeIfPresent(String.self, forKey: .localRelativePath)
+    }
 }
 
 enum MessageRole: String, Codable {
