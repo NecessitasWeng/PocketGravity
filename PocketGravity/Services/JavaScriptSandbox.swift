@@ -2,22 +2,41 @@ import Foundation
 import JavaScriptCore
 
 /// Local sandboxed JavaScript execution powered by Apple's native JavaScriptCore (iOS 7+).
-/// Enables math, JSON/CSV transformation, algorithm checks, and data formatting directly on iPhone.
+/// Features an 8-second wall-clock timeout guard and read-only `workspace.read(path)` / `workspace.list()` bridges
+/// so the Agent can inspect & transform workspace JSON/CSV/text files directly without side effects.
 final class JavaScriptSandbox {
     static let shared = JavaScriptSandbox()
 
-    private let queue = DispatchQueue(label: "com.pocketgravity.jssandbox", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.pocketgravity.jssandbox", qos: .userInitiated, attributes: .concurrent)
 
-    func evaluate(code: String) async -> String {
+    func evaluate(code: String, workspace: String = "Default", timeoutSeconds: TimeInterval = 8.0) async -> String {
         await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var finished = false
+
+            let finishOnce: (String) -> Void = { output in
+                lock.lock()
+                let shouldResume = !finished
+                finished = true
+                lock.unlock()
+                if shouldResume {
+                    continuation.resume(returning: output)
+                }
+            }
+
+            // Wall-clock timeout watchdog so accidental infinite loops never hang the Agent turn
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSeconds) {
+                finishOnce("执行报错:\nJS 沙盒执行超时（超过 \(Int(timeoutSeconds)) 秒），请检查是否存在死循环或过大运算量。")
+            }
+
             queue.async {
-                let result = self.runSync(code: code)
-                continuation.resume(returning: result)
+                let result = self.runSync(code: code, workspace: workspace)
+                finishOnce(result)
             }
         }
     }
 
-    private func runSync(code: String) -> String {
+    private func runSync(code: String, workspace: String) -> String {
         guard let context = JSContext() else {
             return "无法初始化 JavaScriptCore 沙盒环境"
         }
@@ -30,9 +49,26 @@ final class JavaScriptSandbox {
         }
 
         let logBlock: @convention(block) (String) -> Void = { msg in
-            logs.append(msg)
+            if logs.count < 200 {
+                logs.append(msg)
+            }
         }
         context.setObject(logBlock, forKeyedSubscript: "__pg_log" as NSString)
+
+        // Read-only workspace bridge so JS can parse workspace CSV/JSON/Markdown directly
+        let readBlock: @convention(block) (String) -> String = { relPath in
+            do {
+                return try WorkspaceManager.shared.readFile(workspace: workspace, relativePath: relPath)
+            } catch {
+                return "__PG_ERR__:\(error.localizedDescription)"
+            }
+        }
+        let listBlock: @convention(block) () -> [String] = {
+            let entries = (try? WorkspaceManager.shared.listFiles(workspace: workspace)) ?? []
+            return entries.filter { !$0.isDirectory }.map { $0.relativePath }
+        }
+        context.setObject(readBlock, forKeyedSubscript: "__pg_read_file" as NSString)
+        context.setObject(listBlock, forKeyedSubscript: "__pg_list_files" as NSString)
 
         let bootstrap = """
         var console = {
@@ -47,6 +83,16 @@ final class JavaScriptSandbox {
           },
           warn: function() { console.log.apply(console, ['[WARN]'].concat(Array.prototype.slice.call(arguments))); },
           error: function() { console.log.apply(console, ['[ERROR]'].concat(Array.prototype.slice.call(arguments))); }
+        };
+        var workspace = {
+          list: function() { return __pg_list_files(); },
+          read: function(path) {
+            var res = __pg_read_file(String(path || ''));
+            if (typeof res === 'string' && res.indexOf('__PG_ERR__:') === 0) {
+              throw new Error(res.slice(11));
+            }
+            return res;
+          }
         };
         """
         context.evaluateScript(bootstrap)

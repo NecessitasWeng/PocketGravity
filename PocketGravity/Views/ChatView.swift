@@ -33,6 +33,21 @@ struct ChatView: View {
                             .foregroundColor(PGTheme.primaryText)
                             .lineLimit(3)
                         Spacer()
+                        if !engine.isRunning && !visibleMessages.isEmpty {
+                            Button(action: {
+                                engine.bannerError = nil
+                                engine.regenerateLastResponse()
+                            }) {
+                                Text("重试")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(PGTheme.accentIndigo.opacity(0.2))
+                                    .foregroundColor(PGTheme.accentIndigo)
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                        }
                         Button(action: { engine.bannerError = nil }) {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundColor(PGTheme.secondaryText)
@@ -133,6 +148,14 @@ struct ChatView: View {
                                 }
                             }
                         }
+
+                        if !engine.isRunning && engine.activeSession.messages.count >= 4 {
+                            Section(header: Text("上下文管理")) {
+                                Button(action: { engine.compactCurrentSession() }) {
+                                    Label("压缩历史上下文 (/compact)", systemImage: "arrow.down.right.and.arrow.up.left")
+                                }
+                            }
+                        }
                     } label: {
                         VStack(spacing: 1) {
                             HStack(spacing: 5) {
@@ -182,6 +205,15 @@ struct ChatView: View {
                 if engine.isRunning {
                     ProgressView()
                         .scaleEffect(0.8)
+                    if engine.currentStepIndex > 0 {
+                        Text("步 \(engine.currentStepIndex)/\(engine.settings.maxAgentSteps)")
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(PGTheme.accentIndigo.opacity(0.18))
+                            .foregroundColor(PGTheme.accentIndigo)
+                            .cornerRadius(4)
+                    }
                     Text(engine.liveFocusText.isEmpty ? "Agent 运行中..." : engine.liveFocusText)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(PGTheme.accentCyan)

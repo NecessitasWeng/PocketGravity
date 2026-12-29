@@ -19,6 +19,23 @@ final class AgentToolRegistry {
         "run_shortcut"
     ]
 
+    /// Side-effect-free tools that can safely fan out concurrently via TaskGroup.
+    let parallelSafeTools: Set<String> = [
+        "web_search",
+        "fetch_url",
+        "read_skill",
+        "list_files",
+        "read_file",
+        "search_files",
+        "run_javascript",
+        "memory_read",
+        "get_device_context"
+    ]
+
+    func isParallelSafe(toolName: String) -> Bool {
+        parallelSafeTools.contains(toolName)
+    }
+
     func requiresApproval(toolName: String, policy: ApprovalPolicy) -> Bool {
         policy == .askBeforeMutate && mutatingTools.contains(toolName)
     }
@@ -172,7 +189,7 @@ final class AgentToolRegistry {
         if settings.jsSandboxEnabled {
             tools.append(makeTool(
                 name: "run_javascript",
-                description: "在 iPhone 本地 JavaScriptCore 沙盒中执行 JavaScript 代码，用于精确数学计算、JSON/数据清洗、算法验证或日期推算。可用 console.log 输出或 return 返回值。",
+                description: "在 iPhone 本地 JavaScriptCore 沙盒中执行 JavaScript 代码（8 秒超时保护），用于精确数学计算、JSON/CSV 数据清洗或算法验证。内置只读 workspace.list() 和 workspace.read(path) 可直接读取工作区文件，可用 console.log 输出或 return 返回值。",
                 properties: [
                     "code": ["type": "string", "description": "要执行的 JavaScript 代码体（函数内部语法，可直接 return 结果）"]
                 ],
@@ -248,7 +265,21 @@ final class AgentToolRegistry {
         settings: AppSettings,
         skills: [AgentSkill]
     ) async -> ToolExecutionResult {
-        let args = parseJSONObject(argumentsJSON)
+        let trimmedJSON = argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        let args: [String: Any]
+        if trimmedJSON.isEmpty || trimmedJSON == "{}" {
+            args = [:]
+        } else if let data = trimmedJSON.data(using: .utf8),
+                  let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            args = parsed
+        } else {
+            return ToolExecutionResult(
+                output: "参数 JSON 格式无效，无法解析。请修复引号、转义或闭合括号后重新调用 `\(toolName)`。原始参数片段：\(String(trimmedJSON.prefix(240)))",
+                isError: true,
+                updatedPlan: nil,
+                didModifyWorkspace: false
+            )
+        }
 
         switch toolName {
         case "update_plan":
@@ -356,7 +387,7 @@ final class AgentToolRegistry {
 
         case "run_javascript":
             let code = (args["code"] as? String) ?? ""
-            let res = await JavaScriptSandbox.shared.evaluate(code: code)
+            let res = await JavaScriptSandbox.shared.evaluate(code: code, workspace: workspace)
             return ToolExecutionResult(output: res, isError: res.contains("执行报错:"), updatedPlan: nil, didModifyWorkspace: false)
 
         case "memory_read":
@@ -467,6 +498,17 @@ final class AgentToolRegistry {
             return [:]
         }
         return obj
+    }
+
+    func canonicalArgsSignature(toolName: String, rawJSON: String) -> String {
+        let trimmed = rawJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let data = trimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data),
+           let sorted = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+           let str = String(data: sorted, encoding: .utf8) {
+            return "\(toolName)|\(str)"
+        }
+        return "\(toolName)|\(trimmed)"
     }
 
     func prettyJSON(_ raw: String) -> String {

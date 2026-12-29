@@ -205,13 +205,20 @@ final class WorkspaceManager {
         guard fm.fileExists(atPath: url.path) else {
             throw WorkspaceError.fileNotFound(relativePath)
         }
-        let existing = try String(contentsOf: url, encoding: .utf8)
-        guard existing.contains(target) else {
-            throw WorkspaceError.targetNotFound(relativePath)
+        guard !target.isEmpty else {
+            throw WorkspaceError.targetNotFound("\(relativePath)（target 不能为空）")
         }
-        let updated = existing.replacingOccurrences(of: target, with: replacement)
+        let existing = try String(contentsOf: url, encoding: .utf8)
+        let pieces = existing.components(separatedBy: target)
+        let matchCount = pieces.count - 1
+        guard matchCount > 0 else {
+            let lineCount = existing.components(separatedBy: .newlines).count
+            throw WorkspaceError.targetNotFound("\(relativePath)（共 \(lineCount) 行；未找到精确匹配片段，请先调用 read_file 核对原文和缩进后再重试）")
+        }
+        let updated = pieces.joined(separator: replacement)
         try updated.write(to: url, atomically: true, encoding: .utf8)
-        return "已成功精准更新 \(relativePath)"
+        let newLines = updated.components(separatedBy: .newlines).count
+        return "已成功更新 \(relativePath)（精准替换 \(matchCount) 处，当前共 \(newLines) 行 / \(updated.utf8.count) 字节）"
     }
 
     func searchFiles(workspace: String, query: String) throws -> String {
