@@ -15,7 +15,10 @@ final class AgentEngine: ObservableObject {
     @Published var liveFocusText: String = ""
     @Published var currentStepIndex: Int = 0
     @Published var lastContextUsagePercent: Int = 0
+    @Published var activeRunStartedAt: Date? = nil
     @Published var pendingApproval: PendingToolApproval?
+    @Published var pendingQuestion: PendingAgentQuestion?
+    @Published var queuedPrompts: [QueuedPrompt] = []
     @Published var bannerError: String?
 
     @Published var workspaces: [String] = ["Default"]
@@ -24,9 +27,24 @@ final class AgentEngine: ObservableObject {
     private enum Operation { case reply, compact }
     private var lastOperation: Operation = .reply
     private var runTask: Task<Void, Never>?
-    private var approvalContinuation: CheckedContinuation<Bool, Never>?
+    private var approvalContinuation: CheckedContinuation<(approved: Bool, feedback: String?), Never>?
+    private var questionContinuation: CheckedContinuation<String, Never>?
     private var cancellables = Set<AnyCancellable>()
     private var pendingForegroundResumeSessionID: UUID?
+
+    var needsUserAttentionCount: Int {
+        (pendingApproval != nil ? 1 : 0) + (pendingQuestion != nil ? 1 : 0)
+    }
+
+    var needsUserAttentionSummary: String {
+        if let approval = pendingApproval {
+            return "等待审批：\(approval.displayTitle)"
+        }
+        if let q = pendingQuestion {
+            return "Agent 提问：\(String(q.question.prefix(28)))"
+        }
+        return ""
+    }
 
     init() {
         let loadedSettings = StorageService.shared.loadSettings()
@@ -114,6 +132,7 @@ final class AgentEngine: ObservableObject {
 
     func createNewSession(workspace: String? = nil, mode: AgentMode? = nil) {
         stopGenerating()
+        queuedPrompts.removeAll()
         let ws = workspace ?? activeWorkspaceName
         let m = mode ?? activeSession.mode
         let session = ConversationSession(title: "新对话", workspaceName: ws, mode: m)
@@ -127,6 +146,7 @@ final class AgentEngine: ObservableObject {
     func selectSession(_ id: UUID) {
         guard sessions.contains(where: { $0.id == id }) else { return }
         stopGenerating()
+        queuedPrompts.removeAll()
         activeSessionID = id
         lastContextUsagePercent = 0
         refreshWorkspaceData()
@@ -135,6 +155,7 @@ final class AgentEngine: ObservableObject {
     func deleteSession(_ id: UUID) {
         if activeSessionID == id {
             stopGenerating()
+            queuedPrompts.removeAll()
         }
         if let removed = sessions.first(where: { $0.id == id }) {
             AttachmentStore.shared.deleteAttachments(in: removed)
@@ -323,21 +344,32 @@ final class AgentEngine: ObservableObject {
         StorageService.shared.saveSkills(skills)
     }
 
-    // MARK: - Approval Handling
+    // MARK: - Approval, Question, Queue, Steer & Fork
 
-    func resolveToolApproval(approved: Bool) {
+    func resolveToolApproval(approved: Bool, customFeedback: String? = nil) {
         pendingApproval = nil
-        approvalContinuation?.resume(returning: approved)
+        let trimmedFeedback = customFeedback?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (trimmedFeedback?.isEmpty == false) ? trimmedFeedback : nil
+        approvalContinuation?.resume(returning: (approved: approved, feedback: normalized))
         approvalContinuation = nil
     }
 
-    private func waitForUserApproval(toolCallID: String, toolName: String, displayTitle: String, argsJSON: String) async -> Bool {
+    private func waitForUserApproval(
+        toolCallID: String,
+        toolName: String,
+        displayTitle: String,
+        argsJSON: String,
+        workspace: String
+    ) async -> (approved: Bool, feedback: String?) {
         let pretty = AgentToolRegistry.shared.prettyJSON(argsJSON)
+        let diff = AgentToolRegistry.shared.makeDiffPreview(toolName: toolName, argumentsJSON: argsJSON, workspace: workspace)
         pendingApproval = PendingToolApproval(
             toolCallID: toolCallID,
             toolName: toolName,
             displayTitle: displayTitle,
-            argumentsPretty: pretty
+            argumentsPretty: pretty,
+            diffSummary: diff?.summary,
+            diffPreview: diff?.preview
         )
         triggerHaptic(.medium)
         BackgroundExecutionManager.shared.notifyIfInBackground(
@@ -348,6 +380,88 @@ final class AgentEngine: ObservableObject {
         return await withCheckedContinuation { continuation in
             self.approvalContinuation = continuation
         }
+    }
+
+    func answerPendingQuestion(_ answer: String) {
+        let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        pendingQuestion = nil
+        questionContinuation?.resume(returning: trimmed.isEmpty ? "（用户跳过未作答）" : trimmed)
+        questionContinuation = nil
+    }
+
+    private func waitForUserQuestion(toolCallID: String, question: String, options: [String]) async -> String {
+        pendingQuestion = PendingAgentQuestion(
+            toolCallID: toolCallID,
+            question: question,
+            options: options
+        )
+        triggerHaptic(.medium)
+        BackgroundExecutionManager.shared.notifyIfInBackground(
+            title: "PocketGravity 向你提问",
+            body: question,
+            enabled: settings.notifyOnBackgroundComplete
+        )
+        return await withCheckedContinuation { continuation in
+            self.questionContinuation = continuation
+        }
+    }
+
+    func enqueueFollowUp(text: String, attachments: [MessageAttachment] = []) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        if !isRunning {
+            sendUserMessage(text: trimmed, attachments: attachments)
+            return
+        }
+        queuedPrompts.append(QueuedPrompt(text: trimmed, attachments: attachments))
+        triggerHaptic(.light)
+    }
+
+    func removeQueuedFollowUp(_ id: UUID) {
+        queuedPrompts.removeAll { $0.id == id }
+    }
+
+    /// Cancels the active run cleanly and immediately redirects the Agent with the new steering prompt.
+    func steerRunningTurn(text: String, attachments: [MessageAttachment] = []) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        stopGenerating()
+        sendUserMessage(text: trimmed, attachments: attachments)
+    }
+
+    /// Creates a branched session starting cleanly from any message in the current conversation.
+    func forkSession(fromMessageID messageID: UUID) {
+        let current = activeSession
+        guard let idx = current.messages.firstIndex(where: { $0.id == messageID }) else { return }
+
+        var endIdx = idx
+        if current.messages[idx].role == .assistant && !current.messages[idx].toolCalls.isEmpty {
+            let callIDs = Set(current.messages[idx].toolCalls.map { $0.id })
+            while endIdx + 1 < current.messages.count,
+                  current.messages[endIdx + 1].role == .tool,
+                  let tid = current.messages[endIdx + 1].toolCallID,
+                  callIDs.contains(tid) {
+                endIdx += 1
+            }
+        }
+
+        let sliced = Array(current.messages[0...endIdx])
+        let baseTitle = current.title.replacingOccurrences(of: " · 分支", with: "")
+        let forked = ConversationSession(
+            title: "\(String(baseTitle.prefix(18))) · 分支",
+            workspaceName: current.workspaceName,
+            mode: current.mode,
+            messages: sliced,
+            planSteps: current.planSteps
+        )
+
+        stopGenerating()
+        queuedPrompts.removeAll()
+        sessions.insert(forked, at: 0)
+        activeSessionID = forked.id
+        lastContextUsagePercent = 0
+        persistSession(forked, immediate: true)
+        triggerHaptic(.light)
     }
 
     // MARK: - Send & Autonomous Agent Loop
@@ -400,23 +514,35 @@ final class AgentEngine: ObservableObject {
         if let cont = approvalContinuation {
             approvalContinuation = nil
             pendingApproval = nil
-            cont.resume(returning: false)
+            cont.resume(returning: (approved: false, feedback: nil))
         }
-        finishRun()
+        if let qCont = questionContinuation {
+            questionContinuation = nil
+            pendingQuestion = nil
+            qCont.resume(returning: "（任务已手动停止）")
+        }
+        finishRun(allowDequeue: false)
     }
 
     // 取消时由 stopGenerating 同步收尾，旧任务恢复后不能再清理新任务。
-    private func finishRun() {
+    private func finishRun(allowDequeue: Bool = true) {
         runTask = nil
         isRunning = false
         liveFocusText = ""
         currentStepIndex = 0
+        activeRunStartedAt = nil
         if lastOperation == .reply {
             finishPendingMessage()
             persistSessions()
             refreshWorkspaceData()
         }
         BackgroundExecutionManager.shared.endExecution()
+
+        // Auto-drain next queued follow-up prompt cleanly after a successful reply
+        if allowDequeue, lastOperation == .reply, bannerError == nil, !queuedPrompts.isEmpty {
+            let next = queuedPrompts.removeFirst()
+            sendUserMessage(text: next.text, attachments: next.attachments)
+        }
     }
 
     var canCompactSession: Bool {
@@ -446,6 +572,7 @@ final class AgentEngine: ObservableObject {
         bannerError = nil
         isRunning = true
         currentStepIndex = 0
+        activeRunStartedAt = Date()
         liveFocusText = "正在压缩历史上下文 (/compact)..."
         BackgroundExecutionManager.shared.beginExecution(keepAliveAudio: currentSettings.keepAliveInBackground)
 
@@ -489,8 +616,13 @@ final class AgentEngine: ObservableObject {
                 )
                 for try await event in stream {
                     if Task.isCancelled { return }
-                    if case .content(let chunk) = event {
+                    switch event {
+                    case .content(let chunk):
                         summary += chunk
+                    case .usage(let snapshot):
+                        UsageTracker.shared.record(model: profile.model, usage: snapshot)
+                    default:
+                        break
                     }
                 }
             } catch is CancellationError {
@@ -534,6 +666,7 @@ final class AgentEngine: ObservableObject {
         pendingForegroundResumeSessionID = nil
         isRunning = true
         currentStepIndex = 0
+        activeRunStartedAt = Date()
         liveFocusText = "正在思考与规划..."
         BackgroundExecutionManager.shared.beginExecution(keepAliveAudio: currentSettings.keepAliveInBackground)
         if currentSettings.notifyOnBackgroundComplete {
@@ -787,6 +920,9 @@ final class AgentEngine: ObservableObject {
                     }
                     sessions[sIdx].messages[msgIdx].toolCalls = liveRecords
 
+                case .usage(let snapshot):
+                    UsageTracker.shared.record(model: profile.model, usage: snapshot)
+
                 case .retrying(let attempt, let maxAttempts, let reason):
                     liveFocusText = "连接波动（\(reason)），正在自动重连 \(attempt)/\(maxAttempts)..."
 
@@ -1018,23 +1154,50 @@ final class AgentEngine: ObservableObject {
                 continue
             }
 
+            // Special interactive tool: ask_user (pauses neatly for structured user reply)
+            if call.name == "ask_user" {
+                let args = AgentToolRegistry.shared.parseJSONObject(rawArgs)
+                let question = (args["question"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "请确认下一步操作："
+                let options = (args["options"] as? [String] ?? []).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+                record.status = .awaitingApproval
+                liveFocusText = "等待你回答问题..."
+                updateToolRecord(sessionID: sessionID, msgIdx: msgIdx, tcPosition: pos, record: record)
+
+                let answer = await waitForUserQuestion(toolCallID: record.id, question: question, options: options)
+                guard !Task.isCancelled else { return }
+
+                record.status = .completed
+                record.isError = false
+                record.output = "用户回复：\(answer)"
+                record.finishedAt = Date()
+                updateToolRecord(sessionID: sessionID, msgIdx: msgIdx, tcPosition: pos, record: record)
+                appendMessage(ChatMessage(role: .tool, content: record.output, toolCallID: record.id, toolName: record.toolName), toSession: sessionID)
+                continue
+            }
+
             if AgentToolRegistry.shared.requiresApproval(toolName: call.name, policy: settings.approvalPolicy) {
                 record.status = .awaitingApproval
                 liveFocusText = "等待你确认工具：\(record.displayTitle)"
                 updateToolRecord(sessionID: sessionID, msgIdx: msgIdx, tcPosition: pos, record: record)
 
-                let approved = await waitForUserApproval(
+                let decision = await waitForUserApproval(
                     toolCallID: record.id,
                     toolName: record.toolName,
                     displayTitle: record.displayTitle,
-                    argsJSON: record.argumentsJSON
+                    argsJSON: record.argumentsJSON,
+                    workspace: workspace
                 )
 
                 guard !Task.isCancelled else { return }
-                if !approved {
+                if !decision.approved {
                     record.status = .rejected
                     record.isError = true
-                    record.output = "用户拒绝了本次工具执行请求。"
+                    if let feedback = decision.feedback {
+                        record.output = "用户未批准本次操作，并给出调整指令：\(feedback)"
+                    } else {
+                        record.output = "用户拒绝了本次工具执行请求。"
+                    }
                     record.finishedAt = Date()
                     updateToolRecord(sessionID: sessionID, msgIdx: msgIdx, tcPosition: pos, record: record)
                     appendMessage(ChatMessage(role: .tool, content: record.output, toolCallID: record.id, toolName: record.toolName), toSession: sessionID)
@@ -1064,7 +1227,9 @@ final class AgentEngine: ObservableObject {
                         output: result.output + "\n\n[Harness 提示] 工具连续失败，请调整参数或换一种方案。",
                         isError: true,
                         updatedPlan: result.updatedPlan,
-                        didModifyWorkspace: result.didModifyWorkspace
+                        didModifyWorkspace: result.didModifyWorkspace,
+                        diffSummary: result.diffSummary,
+                        diffPreview: result.diffPreview
                     )
                 }
             } else {
@@ -1075,6 +1240,8 @@ final class AgentEngine: ObservableObject {
             record.isError = result.isError
             record.status = result.isError ? .failed : .completed
             record.finishedAt = Date()
+            record.diffSummary = result.diffSummary
+            record.diffPreview = result.diffPreview
             updateToolRecord(sessionID: sessionID, msgIdx: msgIdx, tcPosition: pos, record: record)
 
             if let newPlan = result.updatedPlan,

@@ -283,7 +283,7 @@ struct WorkspaceExplorerView: View {
 
 // MARK: - Workspace File Viewer / HTML Previewer / Editor
 
-private struct WorkspaceFileDetailView: View {
+struct WorkspaceFileDetailView: View {
     let workspace: String
     let entry: WorkspaceFileEntry
     let onSaved: () -> Void
@@ -393,5 +393,132 @@ private struct MemoryEditorSheet: View {
             }
         }
         .navigationViewStyle(.stack)
+    }
+}
+
+// MARK: - In-Thread Quick Workspace Sheet (Opened directly from Chat Composer)
+
+struct WorkspaceQuickSheet: View {
+    @Environment(\.presentationMode) private var presentationMode
+    @ObservedObject var engine: AgentEngine
+    @State private var showMemoryEditor = false
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section(header: Text("当前会话工作区：\(engine.activeWorkspaceName)")) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "folder.fill")
+                            .foregroundColor(PGTheme.accentIndigo)
+                        Text("切换工作区")
+                            .font(.system(size: 14, weight: .medium))
+                        Spacer()
+                        Menu {
+                            ForEach(engine.workspaces, id: \.self) { ws in
+                                Button(action: { engine.switchWorkspace(to: ws) }) {
+                                    Label(ws, systemImage: ws == engine.activeWorkspaceName ? "checkmark" : "folder")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(engine.activeWorkspaceName)
+                                    .font(.system(size: 13, weight: .semibold))
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 10))
+                            }
+                            .foregroundColor(PGTheme.accentCyan)
+                        }
+                    }
+
+                    Button(action: { showMemoryEditor = true }) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "brain.head.profile")
+                                .foregroundColor(PGTheme.accentCyan)
+                            Text("查看 / 编辑长期记忆 (memory.md)")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundColor(PGTheme.primaryText)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundColor(PGTheme.secondaryText)
+                        }
+                    }
+                }
+
+                Section(header: Text("文件与产物 (\(engine.currentWorkspaceFiles.count))")) {
+                    if engine.currentWorkspaceFiles.isEmpty {
+                        Text("当前工作区还没有文件，可直接让 Agent 生成代码、Markdown 或 HTML 看板。")
+                            .font(.caption)
+                            .foregroundColor(PGTheme.secondaryText)
+                            .padding(.vertical, 8)
+                    } else {
+                        ForEach(engine.currentWorkspaceFiles) { entry in
+                            if entry.isDirectory {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "folder.fill")
+                                        .foregroundColor(PGTheme.accentAmber)
+                                    Text(entry.relativePath)
+                                        .font(.system(size: 14, weight: .medium))
+                                }
+                            } else {
+                                NavigationLink(destination: WorkspaceFileDetailView(
+                                    workspace: engine.activeWorkspaceName,
+                                    entry: entry,
+                                    onSaved: { engine.refreshWorkspaceData() }
+                                )) {
+                                    HStack(spacing: 10) {
+                                        quickFileIcon(for: entry)
+                                            .font(.system(size: 16))
+                                            .frame(width: 24)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(entry.relativePath)
+                                                .font(.system(size: 14, weight: .medium))
+                                                .foregroundColor(PGTheme.primaryText)
+                                                .lineLimit(1)
+                                            Text(entry.formattedSize)
+                                                .font(.caption2)
+                                                .foregroundColor(PGTheme.secondaryText)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("工作区速览")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("关闭") { presentationMode.wrappedValue.dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button(action: { engine.refreshWorkspaceData() }) {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+            }
+            .sheet(isPresented: $showMemoryEditor) {
+                MemoryEditorSheet()
+            }
+        }
+        .navigationViewStyle(.stack)
+        .onAppear {
+            engine.refreshWorkspaceData()
+        }
+    }
+
+    @ViewBuilder
+    private func quickFileIcon(for entry: WorkspaceFileEntry) -> some View {
+        if entry.isHTML {
+            Image(systemName: "safari.fill").foregroundColor(PGTheme.accentCyan)
+        } else if entry.isMarkdown {
+            Image(systemName: "doc.richtext.fill").foregroundColor(PGTheme.accentIndigo)
+        } else if ["swift", "py", "js", "ts", "json", "yml", "yaml", "sh"].contains(entry.fileExtension) {
+            Image(systemName: "chevron.left.forwardslash.chevron.right").foregroundColor(PGTheme.accentEmerald)
+        } else {
+            Image(systemName: "doc.text.fill").foregroundColor(PGTheme.secondaryText)
+        }
     }
 }

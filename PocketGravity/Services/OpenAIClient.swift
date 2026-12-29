@@ -46,6 +46,7 @@ enum LLMStreamEvent {
     case reasoning(String)
     case toolCallDelta(StreamToolCallDelta)
     case toolCallComplete(StreamToolCallComplete)
+    case usage(TokenUsageSnapshot)
     case retrying(attempt: Int, maxAttempts: Int, reason: String)
     case finished
 }
@@ -588,18 +589,25 @@ final class OpenAIClient {
 
             case "response.completed", "response.incomplete":
                 responseCompleted = eventType == "response.completed"
-                if !receivedAnyText && !receivedAnyToolCall,
-                   let resp = json["response"] as? [String: Any] {
-                    let emitted = emitEventsFromResponseObject(resp, to: continuation)
-                    if emitted.text { receivedAnyText = true; state.emittedOutput = true }
-                    if emitted.reasoning { receivedAnyReasoning = true; state.emittedOutput = true }
-                    if emitted.toolCall { receivedAnyToolCall = true; state.emittedOutput = true }
+                if let resp = json["response"] as? [String: Any] {
+                    if let usageSnap = Self.parseUsageSnapshot(from: resp) {
+                        continuation.yield(.usage(usageSnap))
+                    }
+                    if !receivedAnyText && !receivedAnyToolCall {
+                        let emitted = emitEventsFromResponseObject(resp, to: continuation)
+                        if emitted.text { receivedAnyText = true; state.emittedOutput = true }
+                        if emitted.reasoning { receivedAnyReasoning = true; state.emittedOutput = true }
+                        if emitted.toolCall { receivedAnyToolCall = true; state.emittedOutput = true }
+                    }
                 }
 
             default:
                 // Fallback if server returned a full non-streamed Responses JSON directly
                 if json["output"] != nil && !receivedAnyText && !receivedAnyToolCall {
                     responseCompleted = json["status"] as? String == "completed"
+                    if let usageSnap = Self.parseUsageSnapshot(from: json) {
+                        continuation.yield(.usage(usageSnap))
+                    }
                     let emitted = emitEventsFromResponseObject(json, to: continuation)
                     if emitted.text { receivedAnyText = true; state.emittedOutput = true }
                     if emitted.reasoning { receivedAnyReasoning = true; state.emittedOutput = true }
@@ -712,6 +720,9 @@ final class OpenAIClient {
         if requireCompletedResponse, (json["status"] as? String) != "completed" {
             throw OpenAIClientError.invalidResponse("未收到完整的响应，已保留原对话。")
         }
+        if let usageSnap = Self.parseUsageSnapshot(from: json) {
+            continuation.yield(.usage(usageSnap))
+        }
         let emitted = emitEventsFromResponseObject(json, to: continuation)
         let any = emitted.text || emitted.reasoning || emitted.toolCall
         if !any {
@@ -791,6 +802,26 @@ final class OpenAIClient {
         }
 
         return (emittedText, emittedReasoning, emittedToolCall)
+    }
+
+    private static func parseUsageSnapshot(from resp: [String: Any]) -> TokenUsageSnapshot? {
+        guard let usage = resp["usage"] as? [String: Any] else { return nil }
+        let inputTokens = (usage["input_tokens"] as? Int) ?? (usage["prompt_tokens"] as? Int) ?? 0
+        let outputTokens = (usage["output_tokens"] as? Int) ?? (usage["completion_tokens"] as? Int) ?? 0
+        var reasoningTokens = 0
+        if let details = usage["output_tokens_details"] as? [String: Any],
+           let r = details["reasoning_tokens"] as? Int {
+            reasoningTokens = r
+        } else if let details = usage["completion_tokens_details"] as? [String: Any],
+                  let r = details["reasoning_tokens"] as? Int {
+            reasoningTokens = r
+        }
+        guard inputTokens > 0 || outputTokens > 0 else { return nil }
+        return TokenUsageSnapshot(
+            inputTokens: inputTokens,
+            outputTokens: outputTokens,
+            reasoningTokens: reasoningTokens
+        )
     }
 
     // MARK: - Retry & Error Classification

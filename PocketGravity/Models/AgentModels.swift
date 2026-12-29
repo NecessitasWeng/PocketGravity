@@ -72,6 +72,51 @@ struct ToolCallRecord: Identifiable, Codable, Equatable {
     var status: ToolCallStatus = .running
     var startedAt: Date = Date()
     var finishedAt: Date?
+    var diffSummary: String? = nil
+    var diffPreview: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, toolName, argumentsJSON, output, isError, status, startedAt, finishedAt
+        case diffSummary, diffPreview
+    }
+
+    init(
+        id: String,
+        toolName: String,
+        argumentsJSON: String,
+        output: String = "",
+        isError: Bool = false,
+        status: ToolCallStatus = .running,
+        startedAt: Date = Date(),
+        finishedAt: Date? = nil,
+        diffSummary: String? = nil,
+        diffPreview: String? = nil
+    ) {
+        self.id = id
+        self.toolName = toolName
+        self.argumentsJSON = argumentsJSON
+        self.output = output
+        self.isError = isError
+        self.status = status
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.diffSummary = diffSummary
+        self.diffPreview = diffPreview
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.toolName = try c.decode(String.self, forKey: .toolName)
+        self.argumentsJSON = try c.decodeIfPresent(String.self, forKey: .argumentsJSON) ?? "{}"
+        self.output = try c.decodeIfPresent(String.self, forKey: .output) ?? ""
+        self.isError = try c.decodeIfPresent(Bool.self, forKey: .isError) ?? false
+        self.status = try c.decodeIfPresent(ToolCallStatus.self, forKey: .status) ?? .completed
+        self.startedAt = try c.decodeIfPresent(Date.self, forKey: .startedAt) ?? Date()
+        self.finishedAt = try c.decodeIfPresent(Date.self, forKey: .finishedAt)
+        self.diffSummary = try c.decodeIfPresent(String.self, forKey: .diffSummary)
+        self.diffPreview = try c.decodeIfPresent(String.self, forKey: .diffPreview)
+    }
 
     var durationText: String? {
         guard let end = finishedAt else { return nil }
@@ -95,6 +140,7 @@ struct ToolCallRecord: Identifiable, Codable, Equatable {
         case "delete_file": return "删除文件"
         case "run_javascript": return "运行 JS 沙盒"
         case "update_plan": return "更新任务清单"
+        case "ask_user": return "向你提问确认"
         case "memory_read": return "读取长期记忆"
         case "memory_write": return "更新长期记忆"
         case "get_clipboard": return "读取剪贴板"
@@ -118,6 +164,7 @@ struct ToolCallRecord: Identifiable, Codable, Equatable {
         case "delete_file": return "trash"
         case "run_javascript": return "chevron.left.forwardslash.chevron.right"
         case "update_plan": return "checklist"
+        case "ask_user": return "questionmark.bubble.fill"
         case "memory_read", "memory_write": return "brain.head.profile"
         case "get_clipboard", "set_clipboard": return "doc.on.clipboard"
         case "run_shortcut": return "bolt.circle.fill"
@@ -348,4 +395,56 @@ struct PendingToolApproval: Identifiable {
     let toolName: String
     let displayTitle: String
     let argumentsPretty: String
+    let diffSummary: String?
+    let diffPreview: String?
+}
+
+struct PendingAgentQuestion: Identifiable {
+    let id = UUID()
+    let toolCallID: String
+    let question: String
+    let options: [String]
+}
+
+struct QueuedPrompt: Identifiable, Equatable {
+    let id = UUID()
+    let text: String
+    let attachments: [MessageAttachment]
+    let createdAt: Date = Date()
+}
+
+struct TokenUsageSnapshot: Codable, Equatable {
+    var inputTokens: Int
+    var outputTokens: Int
+    var reasoningTokens: Int
+
+    var totalTokens: Int {
+        inputTokens + outputTokens
+    }
+}
+
+struct DailyUsageRecord: Identifiable, Codable, Equatable {
+    var id: String { dayKey }
+    var dayKey: String // yyyy-MM-dd
+    var requests: Int = 0
+    var inputTokens: Int = 0
+    var outputTokens: Int = 0
+    var reasoningTokens: Int = 0
+
+    var totalTokens: Int {
+        inputTokens + outputTokens
+    }
+}
+
+struct ModelUsageRecord: Identifiable, Codable, Equatable {
+    var id: String { model }
+    var model: String
+    var requests: Int = 0
+    var inputTokens: Int = 0
+    var outputTokens: Int = 0
+    var reasoningTokens: Int = 0
+
+    var totalTokens: Int {
+        inputTokens + outputTokens
+    }
 }

@@ -3,6 +3,7 @@ import UIKit
 
 struct SettingsView: View {
     @ObservedObject var engine: AgentEngine
+    @ObservedObject private var usageTracker = UsageTracker.shared
 
     @State private var editingProfile: ProviderProfile?
     @State private var searchKeyDraft: String = ""
@@ -10,6 +11,36 @@ struct SettingsView: View {
     var body: some View {
         NavigationView {
             Form {
+                // Token Usage Dashboard Link
+                Section(header: Text("Token 用量仪表盘")) {
+                    NavigationLink(destination: UsageView()) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "chart.bar.fill")
+                                .font(.system(size: 17))
+                                .foregroundColor(PGTheme.accentCyan)
+                                .frame(width: 28, height: 28)
+                                .background(PGTheme.accentCyan.opacity(0.14))
+                                .cornerRadius(7)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("用量统计 · Token 消耗")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(PGTheme.primaryText)
+                                Text("今日 \(usageTracker.todayRecord.requests) 次请求 · 本次会话 \(UsageTracker.formatTokenCount(usageTracker.sessionTokens.totalTokens))")
+                                    .font(.caption)
+                                    .foregroundColor(PGTheme.secondaryText)
+                            }
+
+                            Spacer()
+
+                            Text(UsageTracker.formatTokenCount(usageTracker.todayRecord.totalTokens))
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundColor(PGTheme.accentIndigo)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
                 // Provider Profiles (API Key + OAuth)
                 Section(
                     header: Text("模型与认证配置（点击设为当前，点右侧图标编辑）"),
@@ -169,7 +200,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("1.0.0 (iOS 15.0+ · TrollStore Ready)")
+                        Text("2.0.0 (iOS 15.0+ · TrollStore Ready)")
                             .foregroundColor(PGTheme.secondaryText)
                     }
                     HStack {

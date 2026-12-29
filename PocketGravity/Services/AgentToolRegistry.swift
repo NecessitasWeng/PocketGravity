@@ -6,6 +6,24 @@ struct ToolExecutionResult {
     let isError: Bool
     let updatedPlan: [PlanStep]?
     let didModifyWorkspace: Bool
+    let diffSummary: String?
+    let diffPreview: String?
+
+    init(
+        output: String,
+        isError: Bool,
+        updatedPlan: [PlanStep]? = nil,
+        didModifyWorkspace: Bool = false,
+        diffSummary: String? = nil,
+        diffPreview: String? = nil
+    ) {
+        self.output = output
+        self.isError = isError
+        self.updatedPlan = updatedPlan
+        self.didModifyWorkspace = didModifyWorkspace
+        self.diffSummary = diffSummary
+        self.diffPreview = diffPreview
+    }
 }
 
 final class AgentToolRegistry {
@@ -53,6 +71,7 @@ final class AgentToolRegistry {
         case "delete_file": return "正在删除工作区文件..."
         case "run_javascript": return "正在本地 JS 沙盒运算..."
         case "update_plan": return "正在规划任务执行步骤..."
+        case "ask_user": return "正在等待你回答问题..."
         case "memory_read": return "正在读取长期记忆..."
         case "memory_write": return "正在更新长期记忆..."
         case "get_clipboard": return "正在读取剪贴板..."
@@ -91,6 +110,21 @@ final class AgentToolRegistry {
                 ]
             ],
             required: ["steps"]
+        ))
+
+        // Structured interactive question card (Kettu / Antigravity style)
+        tools.append(makeTool(
+            name: "ask_user",
+            description: "当任务存在关键歧义或需要用户做方向决策时，向用户弹出带快捷选项的结构化提问卡片。仅用于重要决策，常规任务请直接推进不要过度打扰。",
+            properties: [
+                "question": ["type": "string", "description": "简明清晰的问题"],
+                "options": [
+                    "type": "array",
+                    "description": "可选：2-4 个简短推荐选项（用户也可以自由输入其他答复）",
+                    "items": ["type": "string"]
+                ]
+            ],
+            required: ["question"]
         ))
 
         // Skill reader tool (Antigravity SKILL.md protocol)
@@ -349,9 +383,17 @@ final class AgentToolRegistry {
         case "write_file":
             let path = (args["path"] as? String) ?? ""
             let content = (args["content"] as? String) ?? ""
+            let diff = makeDiffPreview(toolName: "write_file", argumentsJSON: argumentsJSON, workspace: workspace)
             do {
                 let msg = try WorkspaceManager.shared.writeFile(workspace: workspace, relativePath: path, content: content)
-                return ToolExecutionResult(output: msg, isError: false, updatedPlan: nil, didModifyWorkspace: true)
+                return ToolExecutionResult(
+                    output: msg,
+                    isError: false,
+                    updatedPlan: nil,
+                    didModifyWorkspace: true,
+                    diffSummary: diff?.summary,
+                    diffPreview: diff?.preview
+                )
             } catch {
                 return ToolExecutionResult(output: error.localizedDescription, isError: true, updatedPlan: nil, didModifyWorkspace: false)
             }
@@ -360,9 +402,17 @@ final class AgentToolRegistry {
             let path = (args["path"] as? String) ?? ""
             let target = (args["target"] as? String) ?? ""
             let replacement = (args["replacement"] as? String) ?? ""
+            let diff = makeDiffPreview(toolName: "edit_file", argumentsJSON: argumentsJSON, workspace: workspace)
             do {
                 let msg = try WorkspaceManager.shared.editFile(workspace: workspace, relativePath: path, target: target, replacement: replacement)
-                return ToolExecutionResult(output: msg, isError: false, updatedPlan: nil, didModifyWorkspace: true)
+                return ToolExecutionResult(
+                    output: msg,
+                    isError: false,
+                    updatedPlan: nil,
+                    didModifyWorkspace: true,
+                    diffSummary: diff?.summary,
+                    diffPreview: diff?.preview
+                )
             } catch {
                 return ToolExecutionResult(output: error.localizedDescription, isError: true, updatedPlan: nil, didModifyWorkspace: false)
             }
@@ -490,6 +540,55 @@ final class AgentToolRegistry {
                 "required": required
             ]
         ]
+    }
+
+    /// Builds a compact unified red/green line diff preview for `edit_file` and `write_file`
+    /// used both in Pre-Execution Approval Cards and Inline Tool History Cards.
+    func makeDiffPreview(toolName: String, argumentsJSON: String, workspace: String) -> (summary: String, preview: String)? {
+        let args = parseJSONObject(argumentsJSON)
+        switch toolName {
+        case "edit_file":
+            let path = (args["path"] as? String) ?? "file"
+            let target = (args["target"] as? String) ?? ""
+            let replacement = (args["replacement"] as? String) ?? ""
+            let oldLines = target.isEmpty ? [] : target.components(separatedBy: .newlines)
+            let newLines = replacement.isEmpty ? [] : replacement.components(separatedBy: .newlines)
+
+            var previewLines: [String] = ["@@ \(path) @@"]
+            for line in oldLines.prefix(18) {
+                previewLines.append("- \(line)")
+            }
+            if oldLines.count > 18 {
+                previewLines.append("- ...(省略 \(oldLines.count - 18) 行)")
+            }
+            for line in newLines.prefix(18) {
+                previewLines.append("+ \(line)")
+            }
+            if newLines.count > 18 {
+                previewLines.append("+ ...(省略 \(newLines.count - 18) 行)")
+            }
+            return (summary: "+\(newLines.count) -\(oldLines.count)", preview: previewLines.joined(separator: "\n"))
+
+        case "write_file":
+            let path = (args["path"] as? String) ?? "file"
+            let content = (args["content"] as? String) ?? ""
+            let newLines = content.isEmpty ? [] : content.components(separatedBy: .newlines)
+            let existing = (try? WorkspaceManager.shared.readFile(workspace: workspace, relativePath: path))
+            let oldCount = existing.map { $0.isEmpty ? 0 : $0.components(separatedBy: .newlines).count } ?? 0
+
+            var previewLines: [String] = [oldCount > 0 ? "@@ 覆写 \(path) (原 \(oldCount) 行) @@" : "@@ 新建 \(path) @@"]
+            for line in newLines.prefix(22) {
+                previewLines.append("+ \(line)")
+            }
+            if newLines.count > 22 {
+                previewLines.append("+ ...(共 \(newLines.count) 行)")
+            }
+            let summary = oldCount > 0 ? "+\(newLines.count) -\(oldCount)" : "+\(newLines.count)"
+            return (summary: summary, preview: previewLines.joined(separator: "\n"))
+
+        default:
+            return nil
+        }
     }
 
     func parseJSONObject(_ raw: String) -> [String: Any] {
