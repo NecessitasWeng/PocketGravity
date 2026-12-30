@@ -301,7 +301,12 @@ final class AgentToolRegistry {
 
     // MARK: - Strict Parameter Validation Helpers
 
-    private func requireNonEmptyString(_ key: String, in args: [String: Any], tool: String) -> Result<String, ToolExecutionResult> {
+    private enum ParamResult {
+        case success(String)
+        case failure(ToolExecutionResult)
+    }
+
+    private func requireNonEmptyString(_ key: String, in args: [String: Any], tool: String) -> ParamResult {
         guard let raw = args[key] as? String else {
             return .failure(ToolExecutionResult(
                 output: "参数校验失败：`\(tool)` 缺少必填字符串参数 `\(key)`。",
@@ -318,7 +323,7 @@ final class AgentToolRegistry {
         return .success(raw)
     }
 
-    private func requireStringPresent(_ key: String, in args: [String: Any], tool: String) -> Result<String, ToolExecutionResult> {
+    private func requireStringPresent(_ key: String, in args: [String: Any], tool: String) -> ParamResult {
         guard let raw = args[key] as? String else {
             return .failure(ToolExecutionResult(
                 output: "参数校验失败：`\(tool)` 缺少必填字符串参数 `\(key)`（为防止意外清空文件内容，已拒绝执行）。",
