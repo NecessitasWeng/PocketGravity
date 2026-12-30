@@ -1,11 +1,14 @@
 import SwiftUI
 
-/// Compact, iOS 15-compatible unified diff preview with Kettu-style sunken neutral surface
-/// and crisp GitHub-style red/green line tinting.
+/// Compact, iOS 15-compatible unified diff preview with Kettu-style sunken neutral surface,
+/// crisp GitHub-style red/green line tinting, and optional full-diff expansion toggle.
 struct DiffPreviewView: View {
     let diffText: String
+    var fullDiffText: String? = nil
     var summary: String? = nil
     var maxHeight: CGFloat = 190
+
+    @State private var showFullDiff: Bool = false
 
     private enum DiffLineKind {
         case header
@@ -20,8 +23,17 @@ struct DiffPreviewView: View {
         let kind: DiffLineKind
     }
 
+    private var hasExpandableFullDiff: Bool {
+        guard let full = fullDiffText, !full.isEmpty else { return false }
+        return full != diffText
+    }
+
+    private var activeSourceText: String {
+        (showFullDiff && hasExpandableFullDiff) ? (fullDiffText ?? diffText) : diffText
+    }
+
     private var parsedLines: [DiffLine] {
-        let rawLines = diffText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let rawLines = activeSourceText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         return rawLines.enumerated().map { idx, line in
             let kind: DiffLineKind
             if line.hasPrefix("@@") || line.hasPrefix("--- ") || line.hasPrefix("+++ ") {
@@ -39,16 +51,33 @@ struct DiffPreviewView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let summary = summary, !summary.isEmpty {
+            if (summary?.isEmpty == false) || hasExpandableFullDiff {
                 HStack(spacing: 6) {
                     Image(systemName: "doc.text.magnifyingglass")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundColor(PGTheme.tertiaryText)
-                    Text("变更预览")
+                    Text("真实差异")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(PGTheme.secondaryText)
+
+                    if let summary = summary, !summary.isEmpty {
+                        diffSummaryText(summary)
+                    }
+
                     Spacer()
-                    diffSummaryText(summary)
+
+                    if hasExpandableFullDiff {
+                        Button(action: {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                showFullDiff.toggle()
+                            }
+                        }) {
+                            Text(showFullDiff ? "收起" : "完整差异")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(PGTheme.controlBlue)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -76,7 +105,7 @@ struct DiffPreviewView: View {
                 .padding(.vertical, 5)
                 .textSelection(.enabled)
             }
-            .frame(maxHeight: maxHeight)
+            .frame(maxHeight: showFullDiff ? min(maxHeight * 2.1, 380) : maxHeight)
             .background(PGTheme.codeBackground)
         }
         .cornerRadius(12)

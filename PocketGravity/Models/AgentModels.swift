@@ -74,10 +74,12 @@ struct ToolCallRecord: Identifiable, Codable, Equatable {
     var finishedAt: Date?
     var diffSummary: String? = nil
     var diffPreview: String? = nil
+    var fullDiffPreview: String? = nil
+    var fileChangeID: UUID? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, toolName, argumentsJSON, output, isError, status, startedAt, finishedAt
-        case diffSummary, diffPreview
+        case diffSummary, diffPreview, fullDiffPreview, fileChangeID
     }
 
     init(
@@ -90,7 +92,9 @@ struct ToolCallRecord: Identifiable, Codable, Equatable {
         startedAt: Date = Date(),
         finishedAt: Date? = nil,
         diffSummary: String? = nil,
-        diffPreview: String? = nil
+        diffPreview: String? = nil,
+        fullDiffPreview: String? = nil,
+        fileChangeID: UUID? = nil
     ) {
         self.id = id
         self.toolName = toolName
@@ -102,6 +106,8 @@ struct ToolCallRecord: Identifiable, Codable, Equatable {
         self.finishedAt = finishedAt
         self.diffSummary = diffSummary
         self.diffPreview = diffPreview
+        self.fullDiffPreview = fullDiffPreview
+        self.fileChangeID = fileChangeID
     }
 
     init(from decoder: Decoder) throws {
@@ -116,6 +122,8 @@ struct ToolCallRecord: Identifiable, Codable, Equatable {
         self.finishedAt = try c.decodeIfPresent(Date.self, forKey: .finishedAt)
         self.diffSummary = try c.decodeIfPresent(String.self, forKey: .diffSummary)
         self.diffPreview = try c.decodeIfPresent(String.self, forKey: .diffPreview)
+        self.fullDiffPreview = try c.decodeIfPresent(String.self, forKey: .fullDiffPreview)
+        self.fileChangeID = try c.decodeIfPresent(UUID.self, forKey: .fileChangeID)
     }
 
     var durationText: String? {
@@ -391,26 +399,66 @@ struct AppSettings: Codable, Equatable {
 
 struct PendingToolApproval: Identifiable {
     let id = UUID()
+    let sessionID: UUID
     let toolCallID: String
     let toolName: String
     let displayTitle: String
     let argumentsPretty: String
     let diffSummary: String?
     let diffPreview: String?
+    let fullDiffPreview: String?
+    let matchCount: Int?
+    let baseFingerprint: String?
+    let targetPath: String?
 }
 
 struct PendingAgentQuestion: Identifiable {
     let id = UUID()
+    let sessionID: UUID
     let toolCallID: String
     let question: String
     let options: [String]
 }
 
 struct QueuedPrompt: Identifiable, Equatable {
-    let id = UUID()
-    let text: String
-    let attachments: [MessageAttachment]
-    let createdAt: Date = Date()
+    let id: UUID
+    var text: String
+    var attachments: [MessageAttachment]
+    let createdAt: Date
+
+    init(id: UUID = UUID(), text: String, attachments: [MessageAttachment] = [], createdAt: Date = Date()) {
+        self.id = id
+        self.text = text
+        self.attachments = attachments
+        self.createdAt = createdAt
+    }
+}
+
+struct SessionDraft: Equatable {
+    var text: String = ""
+    var attachments: [MessageAttachment] = []
+}
+
+enum SessionOperation: Equatable {
+    case reply
+    case compact
+}
+
+/// Decoupled per-session execution, approval, queue, error, and context state.
+struct SessionRuntimeState {
+    var isRunning: Bool = false
+    var liveFocusText: String = ""
+    var currentStepIndex: Int = 0
+    var activeRunStartedAt: Date? = nil
+    var pendingApproval: PendingToolApproval? = nil
+    var pendingQuestion: PendingAgentQuestion? = nil
+    var queuedPrompts: [QueuedPrompt] = []
+    var bannerError: String? = nil
+    var lastOperation: SessionOperation = .reply
+    var lastContextUsagePercent: Int = 0
+    var pinnedWorkspace: String? = nil
+    var lastCompletedAt: Date? = nil
+    var lastCompletedSummary: String? = nil
 }
 
 struct TokenUsageSnapshot: Codable, Equatable {

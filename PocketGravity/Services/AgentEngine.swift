@@ -3,6 +3,13 @@ import Combine
 import UIKit
 
 /// Central state store & autonomous ReAct Agent execution engine for PocketGravity.
+/// Architecture (v2.2):
+/// - Decouples per-session runtime state (`runtimes`), per-session drafts (`drafts`), and queues
+///   from whichever session the user is currently viewing (`activeSessionID`).
+/// - Enforces safe concurrency = 1 for older iOS 15 iPhones while allowing unrestricted browsing,
+///   draft editing, file inspection, and queueing across other sessions without interrupting active runs.
+/// - Pins workspace/profile per run, applies stricter Ask approval immediately mid-run, verifies file
+///   SHA-256 fingerprints across approval waits, and throttles streaming tool argument deltas.
 @MainActor
 final class AgentEngine: ObservableObject {
     @Published var profiles: [ProviderProfile]
@@ -11,40 +18,23 @@ final class AgentEngine: ObservableObject {
     @Published var activeSessionID: UUID
     @Published var skills: [AgentSkill]
 
-    @Published var isRunning: Bool = false
-    @Published var liveFocusText: String = ""
-    @Published var currentStepIndex: Int = 0
-    @Published var lastContextUsagePercent: Int = 0
-    @Published var activeRunStartedAt: Date? = nil
-    @Published var pendingApproval: PendingToolApproval?
-    @Published var pendingQuestion: PendingAgentQuestion?
-    @Published var queuedPrompts: [QueuedPrompt] = []
-    @Published var bannerError: String?
+    // Per-session decoupled runtime state & unsent drafts
+    @Published var runtimes: [UUID: SessionRuntimeState] = [:]
+    @Published var drafts: [UUID: SessionDraft] = [:]
+    @Published var activeRunningSessionID: UUID? = nil
 
+    // Workspace, undo history & storage/toast notices
     @Published var workspaces: [String] = ["Default"]
     @Published var currentWorkspaceFiles: [WorkspaceFileEntry] = []
+    @Published var recentFileChanges: [FileChangeRecord] = []
+    @Published var storageErrorBanner: String? = nil
+    @Published var statusToast: String? = nil
 
-    private enum Operation { case reply, compact }
-    private var lastOperation: Operation = .reply
     private var runTask: Task<Void, Never>?
     private var approvalContinuation: CheckedContinuation<(approved: Bool, feedback: String?), Never>?
     private var questionContinuation: CheckedContinuation<String, Never>?
     private var cancellables = Set<AnyCancellable>()
     private var pendingForegroundResumeSessionID: UUID?
-
-    var needsUserAttentionCount: Int {
-        (pendingApproval != nil ? 1 : 0) + (pendingQuestion != nil ? 1 : 0)
-    }
-
-    var needsUserAttentionSummary: String {
-        if let approval = pendingApproval {
-            return "等待审批：\(approval.displayTitle)"
-        }
-        if let q = pendingQuestion {
-            return "Agent 提问：\(String(q.question.prefix(28)))"
-        }
-        return ""
-    }
 
     init() {
         let loadedSettings = StorageService.shared.loadSettings()
@@ -66,6 +56,10 @@ final class AgentEngine: ObservableObject {
         self.sessions = loadedSessions
         self.activeSessionID = loadedSessions[0].id
         self.skills = loadedSkills
+
+        StorageService.shared.onPersistenceError = { [weak self] msg in
+            self?.storageErrorBanner = msg
+        }
 
         StorageService.shared.saveSkills(loadedSkills)
         StorageService.shared.saveProfiles(loadedProfiles)
@@ -95,12 +89,152 @@ final class AgentEngine: ObservableObject {
     }
 
     private func handleDidBecomeActive() {
-        guard !isRunning, let resumeID = pendingForegroundResumeSessionID else { return }
+        guard activeRunningSessionID == nil, let resumeID = pendingForegroundResumeSessionID else { return }
         pendingForegroundResumeSessionID = nil
-        if activeSessionID == resumeID {
-            bannerError = nil
-            startAgentLoop()
+        if sessions.contains(where: { $0.id == resumeID }) {
+            mutateRuntime(for: resumeID) { $0.bannerError = nil }
+            startAgentLoop(for: resumeID)
         }
+    }
+
+    func retryPendingStorageWrites() {
+        StorageService.shared.retryPendingSaves()
+    }
+
+    func showToast(_ message: String) {
+        statusToast = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { [weak self] in
+            if self?.statusToast == message {
+                self?.statusToast = nil
+            }
+        }
+    }
+
+    // MARK: - Per-Session Runtime & Global Queries
+
+    func runtime(for sessionID: UUID) -> SessionRuntimeState {
+        runtimes[sessionID] ?? SessionRuntimeState()
+    }
+
+    private func mutateRuntime(for sessionID: UUID, _ update: (inout SessionRuntimeState) -> Void) {
+        var state = runtimes[sessionID] ?? SessionRuntimeState()
+        update(&state)
+        runtimes[sessionID] = state
+    }
+
+    func isSessionRunning(_ sessionID: UUID) -> Bool {
+        runtime(for: sessionID).isRunning
+    }
+
+    // Active-session convenience properties (consumed cleanly by ChatView)
+    var isRunning: Bool { runtime(for: activeSessionID).isRunning }
+    var liveFocusText: String { runtime(for: activeSessionID).liveFocusText }
+    var currentStepIndex: Int { runtime(for: activeSessionID).currentStepIndex }
+    var activeRunStartedAt: Date? { runtime(for: activeSessionID).activeRunStartedAt }
+    var pendingApproval: PendingToolApproval? { runtime(for: activeSessionID).pendingApproval }
+    var pendingQuestion: PendingAgentQuestion? { runtime(for: activeSessionID).pendingQuestion }
+    var queuedPrompts: [QueuedPrompt] { runtime(for: activeSessionID).queuedPrompts }
+    var lastContextUsagePercent: Int { runtime(for: activeSessionID).lastContextUsagePercent }
+    var pinnedWorkspaceForActiveSession: String? { runtime(for: activeSessionID).pinnedWorkspace }
+
+    var bannerError: String? {
+        get { runtime(for: activeSessionID).bannerError }
+        set { mutateRuntime(for: activeSessionID) { $0.bannerError = newValue } }
+    }
+
+    // Global cross-session properties (consumed by Dock, Home, and Overview)
+    var globalIsRunning: Bool {
+        activeRunningSessionID != nil
+    }
+
+    var runningSession: ConversationSession? {
+        guard let rid = activeRunningSessionID else { return nil }
+        return sessions.first(where: { $0.id == rid })
+    }
+
+    var attentionSessionID: UUID? {
+        if let rid = activeRunningSessionID {
+            let rt = runtime(for: rid)
+            if rt.pendingApproval != nil || rt.pendingQuestion != nil {
+                return rid
+            }
+        }
+        return runtimes.first(where: { $0.value.pendingApproval != nil || $0.value.pendingQuestion != nil })?.key
+    }
+
+    var attentionSessions: [ConversationSession] {
+        sessions.filter { s in
+            let rt = runtime(for: s.id)
+            return rt.pendingApproval != nil || rt.pendingQuestion != nil
+        }
+    }
+
+    var failedSessions: [ConversationSession] {
+        sessions.filter { s in
+            let rt = runtime(for: s.id)
+            return !rt.isRunning && (rt.bannerError?.isEmpty == false)
+        }
+    }
+
+    var recentlyCompletedSessions: [ConversationSession] {
+        sessions
+            .filter { runtime(for: $0.id).lastCompletedAt != nil }
+            .sorted {
+                (runtime(for: $0.id).lastCompletedAt ?? .distantPast) > (runtime(for: $1.id).lastCompletedAt ?? .distantPast)
+            }
+    }
+
+    var globalNeedsUserAttentionCount: Int {
+        runtimes.values.reduce(0) { acc, rt in
+            acc + (rt.pendingApproval != nil ? 1 : 0) + (rt.pendingQuestion != nil ? 1 : 0)
+        }
+    }
+
+    var globalAttentionSummary: String {
+        guard let sid = attentionSessionID else { return "" }
+        let rt = runtime(for: sid)
+        let titlePrefix = sessions.first(where: { $0.id == sid }).map { "\(String($0.title.prefix(12))) · " } ?? ""
+        if let approval = rt.pendingApproval {
+            return "\(titlePrefix)等待确认：\(approval.displayTitle)"
+        }
+        if let q = rt.pendingQuestion {
+            return "\(titlePrefix)提问：\(String(q.question.prefix(24)))"
+        }
+        return ""
+    }
+
+    // Preserved aliases for concise call sites
+    var needsUserAttentionCount: Int { globalNeedsUserAttentionCount }
+    var needsUserAttentionSummary: String { globalAttentionSummary }
+
+    // MARK: - Per-Session Draft Persistence
+
+    func draft(for sessionID: UUID) -> SessionDraft {
+        drafts[sessionID] ?? SessionDraft()
+    }
+
+    func updateDraftText(_ text: String, for sessionID: UUID) {
+        var d = drafts[sessionID] ?? SessionDraft()
+        if d.text != text {
+            d.text = text
+            drafts[sessionID] = d
+        }
+    }
+
+    func addDraftAttachment(_ attachment: MessageAttachment, for sessionID: UUID) {
+        var d = drafts[sessionID] ?? SessionDraft()
+        d.attachments.append(attachment)
+        drafts[sessionID] = d
+    }
+
+    func removeDraftAttachment(_ attachmentID: UUID, for sessionID: UUID) {
+        var d = drafts[sessionID] ?? SessionDraft()
+        d.attachments.removeAll { $0.id == attachmentID }
+        drafts[sessionID] = d
+    }
+
+    func clearDraft(for sessionID: UUID) {
+        drafts[sessionID] = SessionDraft()
     }
 
     // MARK: - Computed Properties
@@ -128,43 +262,44 @@ final class AgentEngine: ObservableObject {
         activeSession.workspaceName
     }
 
-    // MARK: - Session Management
+    // MARK: - Session Management (Non-Interrupting!)
 
     func createNewSession(workspace: String? = nil, mode: AgentMode? = nil) {
-        stopGenerating()
-        queuedPrompts.removeAll()
         let ws = workspace ?? activeWorkspaceName
         let m = mode ?? activeSession.mode
         let session = ConversationSession(title: "新对话", workspaceName: ws, mode: m)
         sessions.insert(session, at: 0)
         activeSessionID = session.id
-        lastContextUsagePercent = 0
         persistSession(session, immediate: true)
         refreshWorkspaceData()
     }
 
+    /// Switches viewed session WITHOUT interrupting any running background Agent task.
     func selectSession(_ id: UUID) {
         guard sessions.contains(where: { $0.id == id }) else { return }
-        if activeSessionID == id {
-            refreshWorkspaceData()
-            return
-        }
-        stopGenerating()
-        queuedPrompts.removeAll()
         activeSessionID = id
-        lastContextUsagePercent = 0
         refreshWorkspaceData()
     }
 
     func deleteSession(_ id: UUID) {
-        if activeSessionID == id {
-            stopGenerating()
-            queuedPrompts.removeAll()
+        if activeRunningSessionID == id {
+            stopGenerating(for: id)
         }
-        if let removed = sessions.first(where: { $0.id == id }) {
-            AttachmentStore.shared.deleteAttachments(in: removed)
-        }
+        let removed = sessions.first(where: { $0.id == id })
         sessions.removeAll { $0.id == id }
+        runtimes.removeValue(forKey: id)
+        drafts.removeValue(forKey: id)
+
+        if let removed = removed {
+            let extraRetained = drafts.values.flatMap { $0.attachments }
+                + runtimes.values.flatMap { $0.queuedPrompts.flatMap { $0.attachments } }
+            AttachmentStore.shared.deleteUnreferencedAttachments(
+                in: removed,
+                keeping: sessions,
+                extraRetainedAttachments: extraRetained
+            )
+        }
+
         if sessions.isEmpty {
             let fresh = ConversationSession(title: "新对话", workspaceName: "Default", mode: .agent)
             sessions = [fresh]
@@ -177,7 +312,6 @@ final class AgentEngine: ObservableObject {
             }
             StorageService.shared.scheduleDeleteSession(id, orderedIDs: sessions.map { $0.id })
         }
-        lastContextUsagePercent = 0
         refreshWorkspaceData()
     }
 
@@ -200,6 +334,9 @@ final class AgentEngine: ObservableObject {
         var s = activeSession
         s.workspaceName = safe
         activeSession = s
+        if let pinned = pinnedWorkspaceForActiveSession, pinned != safe {
+            showToast("当前执行已锁定在「\(pinned)」，新工作区将在下一轮生效")
+        }
         refreshWorkspaceData()
     }
 
@@ -212,6 +349,26 @@ final class AgentEngine: ObservableObject {
     func refreshWorkspaceData() {
         workspaces = WorkspaceManager.shared.listWorkspaces()
         currentWorkspaceFiles = (try? WorkspaceManager.shared.listFiles(workspace: activeWorkspaceName)) ?? []
+        recentFileChanges = WorkspaceManager.shared.loadRecentChanges()
+    }
+
+    func undoFileChange(_ record: FileChangeRecord) {
+        do {
+            let msg = try WorkspaceManager.shared.undoFileChange(record)
+            refreshWorkspaceData()
+            triggerHaptic(.medium)
+            showToast(msg)
+        } catch {
+            showToast("撤销失败：\(error.localizedDescription)")
+        }
+    }
+
+    func undoFileChange(id: UUID) {
+        guard let record = recentFileChanges.first(where: { $0.id == id && !$0.undone }) else {
+            showToast("未找到可撤销的版本记录")
+            return
+        }
+        undoFileChange(record)
     }
 
     func exportActiveSessionMarkdown() -> String {
@@ -348,10 +505,11 @@ final class AgentEngine: ObservableObject {
         StorageService.shared.saveSkills(skills)
     }
 
-    // MARK: - Approval, Question, Queue, Steer & Fork
+    // MARK: - Approval, Question, Per-Session Queue, Steer & Fork
 
-    func resolveToolApproval(approved: Bool, customFeedback: String? = nil) {
-        pendingApproval = nil
+    func resolveToolApproval(approved: Bool, customFeedback: String? = nil, for sessionID: UUID? = nil) {
+        let sid = sessionID ?? attentionSessionID ?? activeSessionID
+        mutateRuntime(for: sid) { $0.pendingApproval = nil }
         let trimmedFeedback = customFeedback?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = (trimmedFeedback?.isEmpty == false) ? trimmedFeedback : nil
         approvalContinuation?.resume(returning: (approved: approved, feedback: normalized))
@@ -359,22 +517,29 @@ final class AgentEngine: ObservableObject {
     }
 
     private func waitForUserApproval(
+        sessionID: UUID,
         toolCallID: String,
         toolName: String,
         displayTitle: String,
         argsJSON: String,
-        workspace: String
+        workspace: String,
+        diff: DiffAnalysis?
     ) async -> (approved: Bool, feedback: String?) {
         let pretty = AgentToolRegistry.shared.prettyJSON(argsJSON)
-        let diff = AgentToolRegistry.shared.makeDiffPreview(toolName: toolName, argumentsJSON: argsJSON, workspace: workspace)
-        pendingApproval = PendingToolApproval(
+        let approval = PendingToolApproval(
+            sessionID: sessionID,
             toolCallID: toolCallID,
             toolName: toolName,
             displayTitle: displayTitle,
             argumentsPretty: pretty,
             diffSummary: diff?.summary,
-            diffPreview: diff?.preview
+            diffPreview: diff?.preview,
+            fullDiffPreview: diff?.fullPreview,
+            matchCount: diff?.matchCount,
+            baseFingerprint: diff?.baseFingerprint,
+            targetPath: diff?.targetPath
         )
+        mutateRuntime(for: sessionID) { $0.pendingApproval = approval }
         triggerHaptic(.medium)
         BackgroundExecutionManager.shared.notifyIfInBackground(
             title: "PocketGravity 等待确认",
@@ -386,19 +551,22 @@ final class AgentEngine: ObservableObject {
         }
     }
 
-    func answerPendingQuestion(_ answer: String) {
+    func answerPendingQuestion(_ answer: String, for sessionID: UUID? = nil) {
+        let sid = sessionID ?? attentionSessionID ?? activeSessionID
         let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
-        pendingQuestion = nil
+        mutateRuntime(for: sid) { $0.pendingQuestion = nil }
         questionContinuation?.resume(returning: trimmed.isEmpty ? "（用户跳过未作答）" : trimmed)
         questionContinuation = nil
     }
 
-    private func waitForUserQuestion(toolCallID: String, question: String, options: [String]) async -> String {
-        pendingQuestion = PendingAgentQuestion(
+    private func waitForUserQuestion(sessionID: UUID, toolCallID: String, question: String, options: [String]) async -> String {
+        let pending = PendingAgentQuestion(
+            sessionID: sessionID,
             toolCallID: toolCallID,
             question: question,
             options: options
         )
+        mutateRuntime(for: sessionID) { $0.pendingQuestion = pending }
         triggerHaptic(.medium)
         BackgroundExecutionManager.shared.notifyIfInBackground(
             title: "PocketGravity 向你提问",
@@ -410,30 +578,72 @@ final class AgentEngine: ObservableObject {
         }
     }
 
-    func enqueueFollowUp(text: String, attachments: [MessageAttachment] = []) {
+    func enqueueFollowUp(text: String, attachments: [MessageAttachment] = [], in sessionID: UUID? = nil) {
+        let sid = sessionID ?? activeSessionID
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
-        if !isRunning {
-            sendUserMessage(text: trimmed, attachments: attachments)
+        if activeRunningSessionID == nil {
+            sendUserMessage(text: trimmed, attachments: attachments, in: sid)
             return
         }
-        queuedPrompts.append(QueuedPrompt(text: trimmed, attachments: attachments))
+        mutateRuntime(for: sid) { rt in
+            rt.queuedPrompts.append(QueuedPrompt(text: trimmed, attachments: attachments))
+        }
         triggerHaptic(.light)
     }
 
-    func removeQueuedFollowUp(_ id: UUID) {
-        queuedPrompts.removeAll { $0.id == id }
+    func updateQueuedFollowUp(_ id: UUID, newText: String, in sessionID: UUID? = nil) {
+        let sid = sessionID ?? activeSessionID
+        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        mutateRuntime(for: sid) { rt in
+            if let idx = rt.queuedPrompts.firstIndex(where: { $0.id == id }) {
+                rt.queuedPrompts[idx].text = trimmed
+            }
+        }
     }
 
-    /// Cancels the active run cleanly and immediately redirects the Agent with the new steering prompt.
-    func steerRunningTurn(text: String, attachments: [MessageAttachment] = []) {
+    func moveQueuedFollowUpToFront(_ id: UUID, in sessionID: UUID? = nil) {
+        let sid = sessionID ?? activeSessionID
+        mutateRuntime(for: sid) { rt in
+            guard let idx = rt.queuedPrompts.firstIndex(where: { $0.id == id }), idx > 0 else { return }
+            let item = rt.queuedPrompts.remove(at: idx)
+            rt.queuedPrompts.insert(item, at: 0)
+        }
+    }
+
+    func removeQueuedFollowUp(_ id: UUID, in sessionID: UUID? = nil) {
+        let sid = sessionID ?? activeSessionID
+        mutateRuntime(for: sid) { rt in
+            rt.queuedPrompts.removeAll { $0.id == id }
+        }
+    }
+
+    func sendQueuedFollowUpNow(_ id: UUID, in sessionID: UUID? = nil) {
+        let sid = sessionID ?? activeSessionID
+        var popped: QueuedPrompt? = nil
+        mutateRuntime(for: sid) { rt in
+            if let idx = rt.queuedPrompts.firstIndex(where: { $0.id == id }) {
+                popped = rt.queuedPrompts.remove(at: idx)
+            }
+        }
+        guard let prompt = popped else { return }
+        steerRunningTurn(text: prompt.text, attachments: prompt.attachments, in: sid)
+    }
+
+    /// Cancels the active run cleanly and immediately redirects with the new prompt on `sessionID`.
+    func steerRunningTurn(text: String, attachments: [MessageAttachment] = [], in sessionID: UUID? = nil) {
+        let sid = sessionID ?? activeSessionID
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
-        stopGenerating()
-        sendUserMessage(text: trimmed, attachments: attachments)
+        if activeRunningSessionID != nil {
+            stopGenerating(for: activeRunningSessionID)
+        }
+        sendUserMessage(text: trimmed, attachments: attachments, in: sid)
     }
 
-    /// Creates a branched session starting cleanly from any message in the current conversation.
+    /// Creates a branched session starting cleanly from any message WITHOUT interrupting active runs,
+    /// and reconstructs plan steps strictly as of the fork point (no future plan leakage).
     func forkSession(fromMessageID messageID: UUID) {
         let current = activeSession
         guard let idx = current.messages.firstIndex(where: { $0.id == messageID }) else { return }
@@ -450,140 +660,224 @@ final class AgentEngine: ObservableObject {
         }
 
         let sliced = Array(current.messages[0...endIdx])
+        let planAtFork = Self.reconstructPlanSteps(in: sliced)
         let baseTitle = current.title.replacingOccurrences(of: " · 分支", with: "")
         let forked = ConversationSession(
             title: "\(String(baseTitle.prefix(18))) · 分支",
             workspaceName: current.workspaceName,
             mode: current.mode,
             messages: sliced,
-            planSteps: current.planSteps
+            planSteps: planAtFork
         )
 
-        stopGenerating()
-        queuedPrompts.removeAll()
         sessions.insert(forked, at: 0)
         activeSessionID = forked.id
-        lastContextUsagePercent = 0
         persistSession(forked, immediate: true)
         triggerHaptic(.light)
+        showToast("已从该节点创建分支会话")
     }
 
-    // MARK: - Send & Autonomous Agent Loop
+    private static func reconstructPlanSteps(in messages: [ChatMessage]) -> [PlanStep] {
+        for msg in messages.reversed() {
+            for tc in msg.toolCalls.reversed() where tc.toolName == "update_plan" && !tc.isError {
+                let args = AgentToolRegistry.shared.parseJSONObject(tc.argumentsJSON)
+                if let rawSteps = args["steps"] as? [[String: Any]] {
+                    var parsed: [PlanStep] = []
+                    for row in rawSteps {
+                        guard let title = row["title"] as? String, !title.isEmpty else { continue }
+                        let status = PlanStepStatus(rawValue: (row["status"] as? String) ?? "pending") ?? .pending
+                        parsed.append(PlanStep(title: title, status: status))
+                    }
+                    return parsed
+                }
+            }
+        }
+        return []
+    }
 
-    func sendUserMessage(text: String, attachments: [MessageAttachment] = []) {
+    // MARK: - Send, Regenerate, Retry & Stop
+
+    func sendUserMessage(text: String, attachments: [MessageAttachment] = [], in sessionID: UUID? = nil) {
+        let sid = sessionID ?? activeSessionID
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
-        guard !isRunning else { return }
 
-        bannerError = nil
-        let userMsg = ChatMessage(role: .user, content: trimmed, attachments: attachments)
-
-        var session = activeSession
-        if session.messages.isEmpty && session.title == "新对话" {
-            let candidate = trimmed.isEmpty ? "图片分析" : trimmed
-            session.title = String(candidate.prefix(24))
+        // Concurrency = 1 safety: if another (or same) session is running, auto-queue neatly instead of dropping or killing it
+        if let busyID = activeRunningSessionID {
+            mutateRuntime(for: sid) { rt in
+                rt.queuedPrompts.append(QueuedPrompt(text: trimmed, attachments: attachments))
+            }
+            if busyID != sid {
+                let busyTitle = sessions.first(where: { $0.id == busyID })?.title ?? "其他会话"
+                showToast("「\(String(busyTitle.prefix(10)))」运行中，已加入待发队列")
+            }
+            triggerHaptic(.light)
+            return
         }
-        session.messages.append(userMsg)
-        session.updatedAt = Date()
-        activeSession = session
+
+        guard let sIdx = sessions.firstIndex(where: { $0.id == sid }) else { return }
+        mutateRuntime(for: sid) { $0.bannerError = nil }
+
+        let userMsg = ChatMessage(role: .user, content: trimmed, attachments: attachments)
+        if sessions[sIdx].messages.isEmpty && sessions[sIdx].title == "新对话" {
+            let candidate = trimmed.isEmpty ? "图片分析" : trimmed
+            sessions[sIdx].title = String(candidate.prefix(24))
+        }
+        sessions[sIdx].messages.append(userMsg)
+        sessions[sIdx].updatedAt = Date()
+        persistSession(sessions[sIdx])
 
         triggerHaptic(.light)
-        startAgentLoop()
+        startAgentLoop(for: sid)
     }
 
-    func regenerateLastResponse() {
-        guard !isRunning else { return }
-        var session = activeSession
-        while let last = session.messages.last, last.role == .assistant || last.role == .tool {
-            session.messages.removeLast()
+    func regenerateLastResponse(for sessionID: UUID? = nil) {
+        let sid = sessionID ?? activeSessionID
+        guard activeRunningSessionID == nil,
+              let sIdx = sessions.firstIndex(where: { $0.id == sid }) else {
+            if activeRunningSessionID != nil {
+                showToast("当前有任务正在执行，请稍候或先停止当前任务")
+            }
+            return
         }
-        guard !session.messages.isEmpty else { return }
-        activeSession = session
-        startAgentLoop()
+        while let last = sessions[sIdx].messages.last, last.role == .assistant || last.role == .tool {
+            sessions[sIdx].messages.removeLast()
+        }
+        guard !sessions[sIdx].messages.isEmpty else { return }
+        persistSession(sessions[sIdx])
+        startAgentLoop(for: sid)
     }
 
-    func retryLastOperation() {
-        if lastOperation == .compact {
-            compactCurrentSession()
+    func retryLastOperation(for sessionID: UUID? = nil) {
+        let sid = sessionID ?? activeSessionID
+        if runtime(for: sid).lastOperation == .compact {
+            compactCurrentSession(for: sid)
         } else {
-            regenerateLastResponse()
+            regenerateLastResponse(for: sid)
         }
     }
 
-    func stopGenerating() {
+    func stopGenerating(for sessionID: UUID? = nil) {
+        let targetID = sessionID ?? activeRunningSessionID ?? activeSessionID
+        guard activeRunningSessionID == targetID else { return }
+
         pendingForegroundResumeSessionID = nil
-        bannerError = nil
-        guard let task = runTask else { return }
+        mutateRuntime(for: targetID) { $0.bannerError = nil }
+
+        guard let task = runTask else {
+            finishRun(for: targetID, allowDequeue: false)
+            return
+        }
         task.cancel()
         if let cont = approvalContinuation {
             approvalContinuation = nil
-            pendingApproval = nil
+            mutateRuntime(for: targetID) { $0.pendingApproval = nil }
             cont.resume(returning: (approved: false, feedback: nil))
         }
         if let qCont = questionContinuation {
             questionContinuation = nil
-            pendingQuestion = nil
+            mutateRuntime(for: targetID) { $0.pendingQuestion = nil }
             qCont.resume(returning: "（任务已手动停止）")
         }
-        finishRun(allowDequeue: false)
+        finishRun(for: targetID, allowDequeue: false)
     }
 
-    // 取消时由 stopGenerating 同步收尾，旧任务恢复后不能再清理新任务。
-    private func finishRun(allowDequeue: Bool = true) {
+    private func finishRun(for sessionID: UUID, allowDequeue: Bool = true) {
+        let op = runtime(for: sessionID).lastOperation
+        let hadError = runtime(for: sessionID).bannerError != nil
+
         runTask = nil
-        isRunning = false
-        liveFocusText = ""
-        currentStepIndex = 0
-        activeRunStartedAt = nil
-        if lastOperation == .reply {
-            finishPendingMessage()
-            persistSessions()
+        if activeRunningSessionID == sessionID {
+            activeRunningSessionID = nil
+        }
+
+        mutateRuntime(for: sessionID) { rt in
+            rt.isRunning = false
+            rt.liveFocusText = ""
+            rt.currentStepIndex = 0
+            rt.activeRunStartedAt = nil
+            rt.pendingApproval = nil
+            rt.pendingQuestion = nil
+            rt.pinnedWorkspace = nil
+        }
+
+        if op == .reply {
+            finishPendingMessage(in: sessionID)
+            if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
+                persistSession(sessions[sIdx], immediate: false)
+            }
             refreshWorkspaceData()
         }
         BackgroundExecutionManager.shared.endExecution()
 
-        // Auto-drain next queued follow-up prompt cleanly after a successful reply
-        if allowDequeue, lastOperation == .reply, bannerError == nil, !queuedPrompts.isEmpty {
-            let next = queuedPrompts.removeFirst()
-            sendUserMessage(text: next.text, attachments: next.attachments)
+        // Auto-drain next queued prompt: prefer the same session first, then any other session with queued prompts
+        guard allowDequeue, !hadError else { return }
+        if let next = dequeueFirstPrompt(in: sessionID) {
+            sendUserMessage(text: next.text, attachments: next.attachments, in: sessionID)
+            return
         }
+        for s in sessions where s.id != sessionID {
+            if let next = dequeueFirstPrompt(in: s.id) {
+                sendUserMessage(text: next.text, attachments: next.attachments, in: s.id)
+                return
+            }
+        }
+    }
+
+    private func dequeueFirstPrompt(in sessionID: UUID) -> QueuedPrompt? {
+        guard var rt = runtimes[sessionID], !rt.queuedPrompts.isEmpty else { return nil }
+        let first = rt.queuedPrompts.removeFirst()
+        runtimes[sessionID] = rt
+        return first
     }
 
     var canCompactSession: Bool {
-        let messages = activeSession.messages
-        return messages.count >= 4 && messages.dropFirst().contains(where: { $0.role == .user })
+        canCompact(sessionID: activeSessionID)
     }
 
-    /// Compacts long conversation history using the active model into a structured handoff summary,
-    /// freeing context window and preventing context rot on mobile.
-    func compactCurrentSession() {
-        guard !isRunning else { return }
-        lastOperation = .compact
-        var history = activeSession
-        guard history.messages.count >= 4,
-              let lastUser = history.messages.lastIndex(where: { $0.role == .user }),
-              lastUser > 0 else {
-            bannerError = "当前对话暂无可压缩的历史轮次。"
+    func canCompact(sessionID: UUID) -> Bool {
+        guard let session = sessions.first(where: { $0.id == sessionID }) else { return false }
+        return session.messages.count >= 4 && session.messages.dropFirst().contains(where: { $0.role == .user })
+    }
+
+    func compactCurrentSession(for targetSessionID: UUID? = nil) {
+        let sessionID = targetSessionID ?? activeSessionID
+        guard activeRunningSessionID == nil,
+              let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) else {
+            if activeRunningSessionID != nil {
+                showToast("当前有任务正在执行，完成后再压缩上下文")
+            }
             return
         }
 
-        let sessionID = history.id
+        mutateRuntime(for: sessionID) { $0.lastOperation = .compact }
+        var history = sessions[sIdx]
+        guard history.messages.count >= 4,
+              let lastUser = history.messages.lastIndex(where: { $0.role == .user }),
+              lastUser > 0 else {
+            mutateRuntime(for: sessionID) { $0.bannerError = "当前对话暂无可压缩的历史轮次。" }
+            return
+        }
+
         history.messages.removeSubrange(lastUser...)
         let profile = activeProfile
         let currentSettings = settings
 
         pendingForegroundResumeSessionID = nil
-        bannerError = nil
-        isRunning = true
-        currentStepIndex = 0
-        activeRunStartedAt = Date()
-        liveFocusText = "正在压缩历史上下文 (/compact)..."
+        activeRunningSessionID = sessionID
+        mutateRuntime(for: sessionID) { rt in
+            rt.bannerError = nil
+            rt.isRunning = true
+            rt.currentStepIndex = 0
+            rt.activeRunStartedAt = Date()
+            rt.liveFocusText = "正在压缩历史上下文 (/compact)..."
+        }
         BackgroundExecutionManager.shared.beginExecution(keepAliveAudio: currentSettings.keepAliveInBackground)
 
         runTask = Task { [weak self] in
             guard let self = self, !Task.isCancelled else { return }
             defer {
-                if !Task.isCancelled { self.finishRun() }
+                if !Task.isCancelled { self.finishRun(for: sessionID, allowDequeue: true) }
             }
 
             let transcript = self.sessionMarkdown(history)
@@ -633,57 +927,77 @@ final class AgentEngine: ObservableObject {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
-                self.bannerError = "压缩上下文失败：\(OpenAIClient.detailedErrorDescription(error))"
+                self.mutateRuntime(for: sessionID) {
+                    $0.bannerError = "压缩上下文失败：\(OpenAIClient.detailedErrorDescription(error))"
+                }
                 return
             }
 
             guard !Task.isCancelled,
-                  let sIdx = self.sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+                  let idxNow = self.sessions.firstIndex(where: { $0.id == sessionID }) else { return }
             let cleaned = summary.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else {
-                self.bannerError = "未收到有效摘要，已保留原对话。"
+                self.mutateRuntime(for: sessionID) { $0.bannerError = "未收到有效摘要，已保留原对话。" }
                 return
             }
 
-            // 保留最近一轮的提问、附件和完整的工具调用链。
             let summaryMsg = ChatMessage(
                 role: .assistant,
                 content: "📦 **历史上下文已压缩摘要**\n\n\(cleaned)"
             )
-            let safeSplit = min(lastUser, self.sessions[sIdx].messages.count)
-            self.sessions[sIdx].messages.replaceSubrange(..<safeSplit, with: [summaryMsg])
-            self.sessions[sIdx].updatedAt = Date()
-            self.lastContextUsagePercent = 0
-            self.persistSession(self.sessions[sIdx], immediate: true)
+            let safeSplit = min(lastUser, self.sessions[idxNow].messages.count)
+            self.sessions[idxNow].messages.replaceSubrange(..<safeSplit, with: [summaryMsg])
+            self.sessions[idxNow].updatedAt = Date()
+            self.mutateRuntime(for: sessionID) { $0.lastContextUsagePercent = 0 }
+            self.persistSession(self.sessions[idxNow], immediate: true)
             self.triggerHaptic(.light)
         }
     }
 
-    private func startAgentLoop() {
-        lastOperation = .reply
-        bannerError = nil
-        let sessionID = activeSessionID
-        let profile = activeProfile
-        let currentSettings = settings
-        let currentSkills = skills
+    // MARK: - Autonomous Agent Execution Loop (Pinned Workspace & Profile + Live Stricter Policy)
+
+    private func effectiveApprovalPolicy(startingPolicy: ApprovalPolicy) -> ApprovalPolicy {
+        if startingPolicy == .askBeforeMutate || settings.approvalPolicy == .askBeforeMutate {
+            return .askBeforeMutate
+        }
+        return .autoExecute
+    }
+
+    private func startAgentLoop(for sessionID: UUID) {
+        guard let initialIdx = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+
+        // Pin workspace, mode, profile, and tool settings for the entire duration of this run
+        let pinnedWorkspace = sessions[initialIdx].workspaceName
+        let pinnedMode = sessions[initialIdx].mode
+        let pinnedProfile = activeProfile
+        let pinnedSettings = settings
+        let startingPolicy = settings.approvalPolicy
+        let pinnedSkills = skills
 
         pendingForegroundResumeSessionID = nil
-        isRunning = true
-        currentStepIndex = 0
-        activeRunStartedAt = Date()
-        liveFocusText = "正在思考与规划..."
-        BackgroundExecutionManager.shared.beginExecution(keepAliveAudio: currentSettings.keepAliveInBackground)
-        if currentSettings.notifyOnBackgroundComplete {
+        activeRunningSessionID = sessionID
+        mutateRuntime(for: sessionID) { rt in
+            rt.lastOperation = .reply
+            rt.bannerError = nil
+            rt.isRunning = true
+            rt.currentStepIndex = 0
+            rt.activeRunStartedAt = Date()
+            rt.pinnedWorkspace = pinnedWorkspace
+            rt.liveFocusText = "正在思考与规划..."
+        }
+
+        BackgroundExecutionManager.shared.beginExecution(keepAliveAudio: pinnedSettings.keepAliveInBackground)
+        if pinnedSettings.notifyOnBackgroundComplete {
             BackgroundExecutionManager.shared.requestNotificationPermissionIfNeeded()
         }
 
         runTask = Task { [weak self] in
             guard let self = self, !Task.isCancelled else { return }
             defer {
-                if !Task.isCancelled { self.finishRun() }
+                if !Task.isCancelled { self.finishRun(for: sessionID, allowDequeue: true) }
             }
 
-            let maxSteps = max(1, min(30, currentSettings.maxAgentSteps))
+            let maxSteps = max(1, min(30, pinnedSettings.maxAgentSteps))
             var callSignatureCounts: [String: Int] = [:]
             var consecutiveToolFailures = 0
             var didExhaustStepsWithTools = false
@@ -692,37 +1006,35 @@ final class AgentEngine: ObservableObject {
                 if Task.isCancelled { break }
                 guard let sessionIdx = self.sessions.firstIndex(where: { $0.id == sessionID }) else { break }
 
-                self.currentStepIndex = step
-                let mode = self.sessions[sessionIdx].mode
-                let workspace = self.sessions[sessionIdx].workspaceName
-                let enabledSkills = currentSkills.filter { $0.isEnabled }
-                let toolsSchema: [[String: Any]]? = (mode == .agent && profile.supportsTools)
-                    ? AgentToolRegistry.shared.openAIToolsSchema(settings: currentSettings, hasEnabledSkills: !enabledSkills.isEmpty)
+                self.mutateRuntime(for: sessionID) { $0.currentStepIndex = step }
+                let enabledSkills = pinnedSkills.filter { $0.isEnabled }
+                let toolsSchema: [[String: Any]]? = (pinnedMode == .agent && pinnedProfile.supportsTools)
+                    ? AgentToolRegistry.shared.openAIToolsSchema(settings: pinnedSettings, hasEnabledSkills: !enabledSkills.isEmpty)
                     : nil
 
                 let instructionsText = self.buildSystemPrompt(
-                    workspace: workspace,
-                    mode: mode,
-                    settings: currentSettings,
+                    workspace: pinnedWorkspace,
+                    mode: pinnedMode,
+                    settings: pinnedSettings,
                     skills: enabledSkills,
                     planSteps: self.sessions[sessionIdx].planSteps,
-                    stepInfo: mode == .agent ? (step: step, maxSteps: maxSteps) : nil
+                    stepInfo: pinnedMode == .agent ? (step: step, maxSteps: maxSteps) : nil
                 )
                 let inputItems = self.buildResponsesInputPayload(
                     session: self.sessions[sessionIdx],
-                    profile: profile,
+                    profile: pinnedProfile,
                     instructionsLength: instructionsText.count,
                     hasTools: toolsSchema != nil
                 )
 
                 let stepOutcome = await self.runSingleLLMStreamStep(
                     sessionID: sessionID,
-                    profile: profile,
+                    profile: pinnedProfile,
                     instructions: instructionsText,
                     inputItems: inputItems,
                     toolsPayload: toolsSchema,
                     focusHint: step == 1
-                        ? (mode == .agent ? "Agent 正在推理与规划..." : "正在生成回复...")
+                        ? (pinnedMode == .agent ? "Agent 正在推理与规划..." : "正在生成回复...")
                         : "Agent 正在整合工具结果（第 \(step)/\(maxSteps) 步）..."
                 )
 
@@ -736,44 +1048,49 @@ final class AgentEngine: ObservableObject {
                        msgIdx < self.sessions[sIdx].messages.count {
                         self.triggerHaptic(.light)
                         let preview = self.sessions[sIdx].messages[msgIdx].content.trimmingCharacters(in: .whitespacesAndNewlines)
+                        self.mutateRuntime(for: sessionID) { rt in
+                            rt.lastCompletedAt = Date()
+                            rt.lastCompletedSummary = preview.isEmpty ? "已完成回复" : String(preview.prefix(64))
+                        }
                         BackgroundExecutionManager.shared.notifyIfInBackground(
                             title: "PocketGravity 已完成回答",
                             body: preview.isEmpty ? "Agent 任务已执行完毕，点击查看结果。" : preview,
-                            enabled: currentSettings.notifyOnBackgroundComplete
+                            enabled: pinnedSettings.notifyOnBackgroundComplete
                         )
                     }
                     break
                 }
 
-                // Execute tool calls: fan out contiguous parallel-safe read-only tools concurrently via TaskGroup!
                 await self.executeToolCallsBatch(
                     orderedCalls: orderedCalls,
                     sessionID: sessionID,
                     msgIdx: msgIdx,
-                    workspace: workspace,
-                    settings: currentSettings,
-                    skills: currentSkills,
+                    workspace: pinnedWorkspace,
+                    baseSettings: pinnedSettings,
+                    startingPolicy: startingPolicy,
+                    skills: pinnedSkills,
                     callSignatureCounts: &callSignatureCounts,
                     consecutiveToolFailures: &consecutiveToolFailures
                 )
 
                 guard !Task.isCancelled else { return }
-                self.persistSessions()
+                if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionID }) {
+                    self.persistSession(self.sessions[sIdx], immediate: false)
+                }
 
                 if step == maxSteps {
                     didExhaustStepsWithTools = true
                 }
             }
 
-            // Graceful final synthesis turn if the Agent hit maxSteps right after executing tools
+            // Graceful final synthesis turn if maxSteps was hit right after tool execution
             if didExhaustStepsWithTools && !Task.isCancelled,
                let sessionIdx = self.sessions.firstIndex(where: { $0.id == sessionID }) {
-                let workspace = self.sessions[sessionIdx].workspaceName
-                let enabledSkills = currentSkills.filter { $0.isEnabled }
+                let enabledSkills = pinnedSkills.filter { $0.isEnabled }
                 let baseInstructions = self.buildSystemPrompt(
-                    workspace: workspace,
-                    mode: self.sessions[sessionIdx].mode,
-                    settings: currentSettings,
+                    workspace: pinnedWorkspace,
+                    mode: pinnedMode,
+                    settings: pinnedSettings,
                     skills: enabledSkills,
                     planSteps: self.sessions[sessionIdx].planSteps,
                     stepInfo: nil
@@ -781,13 +1098,13 @@ final class AgentEngine: ObservableObject {
                 let wrapUpInstructions = baseInstructions + "\n\n[Harness 收尾指令] 本轮已达到最大工具调用步数上限（\(maxSteps) 步），现在禁止再调用工具。请立即综合以上全部工具结果，向用户给出清晰、完整、有条理的最终回答与后续建议。"
                 let inputItems = self.buildResponsesInputPayload(
                     session: self.sessions[sessionIdx],
-                    profile: profile,
+                    profile: pinnedProfile,
                     instructionsLength: wrapUpInstructions.count,
                     hasTools: false
                 )
                 let finalOutcome = await self.runSingleLLMStreamStep(
                     sessionID: sessionID,
-                    profile: profile,
+                    profile: pinnedProfile,
                     instructions: wrapUpInstructions,
                     inputItems: inputItems,
                     toolsPayload: nil,
@@ -799,10 +1116,14 @@ final class AgentEngine: ObservableObject {
                    msgIdx < self.sessions[sIdx].messages.count {
                     self.triggerHaptic(.light)
                     let preview = self.sessions[sIdx].messages[msgIdx].content.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.mutateRuntime(for: sessionID) { rt in
+                        rt.lastCompletedAt = Date()
+                        rt.lastCompletedSummary = preview.isEmpty ? "已完成汇总" : String(preview.prefix(64))
+                    }
                     BackgroundExecutionManager.shared.notifyIfInBackground(
                         title: "PocketGravity 已完成汇总",
                         body: preview.isEmpty ? "Agent 已完成本轮分析，点击查看结果。" : preview,
-                        enabled: currentSettings.notifyOnBackgroundComplete
+                        enabled: pinnedSettings.notifyOnBackgroundComplete
                     )
                 }
             }
@@ -830,14 +1151,17 @@ final class AgentEngine: ObservableObject {
         let assistantMsg = ChatMessage(role: .assistant, content: "", isStreaming: true)
         sessions[sessionIdx].messages.append(assistantMsg)
         let msgIdx = sessions[sessionIdx].messages.count - 1
-        liveFocusText = focusHint
+        mutateRuntime(for: sessionID) { $0.liveFocusText = focusHint }
 
         var toolBuilders: [Int: (id: String, name: String, args: String)] = [:]
+        var orderedToolIndices: [Int] = []
         var thinkParser = IncrementalThinkParser()
         var explicitReasoningAccumulator = ""
         var receivedAnyContent = false
         var lastUIFlushTime: TimeInterval = 0
         var hasDirtyText = false
+        var lastToolFlushTime: TimeInterval = 0
+        var dirtyToolIndices = Set<Int>()
 
         func flushTextToUI(force: Bool) {
             guard hasDirtyText || force else { return }
@@ -862,6 +1186,41 @@ final class AgentEngine: ObservableObject {
             hasDirtyText = false
         }
 
+        /// Throttled incremental tool-call UI flush (75ms cadence) updating ONLY modified slots.
+        func flushToolsToUI(force: Bool) {
+            guard !dirtyToolIndices.isEmpty else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if !force && (now - lastToolFlushTime) < 0.075 { return }
+            guard let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
+                  msgIdx < sessions[sIdx].messages.count else { return }
+
+            var records = sessions[sIdx].messages[msgIdx].toolCalls
+            if records.count != orderedToolIndices.count {
+                records = orderedToolIndices.compactMap { idx -> ToolCallRecord? in
+                    guard let b = toolBuilders[idx] else { return nil }
+                    return ToolCallRecord(
+                        id: b.id,
+                        toolName: b.name.isEmpty ? "preparing_tool" : b.name,
+                        argumentsJSON: b.args,
+                        status: .running
+                    )
+                }
+            } else {
+                for idx in dirtyToolIndices {
+                    if let pos = orderedToolIndices.firstIndex(of: idx),
+                       pos < records.count,
+                       let b = toolBuilders[idx] {
+                        records[pos].id = b.id
+                        records[pos].toolName = b.name.isEmpty ? "preparing_tool" : b.name
+                        records[pos].argumentsJSON = b.args
+                    }
+                }
+            }
+            sessions[sIdx].messages[msgIdx].toolCalls = records
+            dirtyToolIndices.removeAll()
+            lastToolFlushTime = now
+        }
+
         do {
             let stream = OpenAIClient.shared.streamResponse(
                 profile: profile,
@@ -872,8 +1231,7 @@ final class AgentEngine: ObservableObject {
 
             for try await event in stream {
                 if Task.isCancelled { break }
-                guard let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
-                      msgIdx < sessions[sIdx].messages.count else { break }
+                guard sessions.contains(where: { $0.id == sessionID }) else { break }
 
                 switch event {
                 case .reasoning(let chunk):
@@ -889,54 +1247,50 @@ final class AgentEngine: ObservableObject {
 
                 case .toolCallDelta(let delta):
                     flushTextToUI(force: true)
+                    let isNewTool = toolBuilders[delta.index] == nil
                     var builder = toolBuilders[delta.index] ?? (id: "call_\(UUID().uuidString.prefix(8))", name: "", args: "")
                     if let id = delta.id, !id.isEmpty { builder.id = id }
                     if let name = delta.name, !name.isEmpty { builder.name += name }
                     if let args = delta.argumentsChunk, !args.isEmpty { builder.args += args }
                     toolBuilders[delta.index] = builder
-
-                    let liveRecords = toolBuilders.keys.sorted().map { k -> ToolCallRecord in
-                        let b = toolBuilders[k]!
-                        return ToolCallRecord(
-                            id: b.id,
-                            toolName: b.name.isEmpty ? "preparing_tool" : b.name,
-                            argumentsJSON: b.args,
-                            status: .running
-                        )
+                    if isNewTool {
+                        orderedToolIndices = toolBuilders.keys.sorted()
                     }
-                    sessions[sIdx].messages[msgIdx].toolCalls = liveRecords
+                    dirtyToolIndices.insert(delta.index)
+                    flushToolsToUI(force: isNewTool)
 
                 case .toolCallComplete(let complete):
                     flushTextToUI(force: true)
+                    let isNewTool = toolBuilders[complete.index] == nil
                     toolBuilders[complete.index] = (
                         id: complete.id,
                         name: complete.name,
                         args: complete.fullArguments
                     )
-                    let liveRecords = toolBuilders.keys.sorted().map { k -> ToolCallRecord in
-                        let b = toolBuilders[k]!
-                        return ToolCallRecord(
-                            id: b.id,
-                            toolName: b.name.isEmpty ? "preparing_tool" : b.name,
-                            argumentsJSON: b.args,
-                            status: .running
-                        )
+                    if isNewTool {
+                        orderedToolIndices = toolBuilders.keys.sorted()
                     }
-                    sessions[sIdx].messages[msgIdx].toolCalls = liveRecords
+                    dirtyToolIndices.insert(complete.index)
+                    flushToolsToUI(force: true)
 
                 case .usage(let snapshot):
                     UsageTracker.shared.record(model: profile.model, usage: snapshot)
 
                 case .retrying(let attempt, let maxAttempts, let reason):
-                    liveFocusText = "连接波动（\(reason)），正在自动重连 \(attempt)/\(maxAttempts)..."
+                    mutateRuntime(for: sessionID) {
+                        $0.liveFocusText = "连接波动（\(reason)），正在自动重连 \(attempt)/\(maxAttempts)..."
+                    }
 
                 case .finished:
                     flushTextToUI(force: true)
+                    flushToolsToUI(force: true)
                 }
             }
             flushTextToUI(force: true)
+            flushToolsToUI(force: true)
         } catch {
             flushTextToUI(force: true)
+            flushToolsToUI(force: true)
             if Task.isCancelled || error is CancellationError {
                 return SingleStepStreamOutcome(succeeded: false, messageIndex: nil, orderedToolCalls: [])
             }
@@ -950,19 +1304,21 @@ final class AgentEngine: ObservableObject {
                     sessions[sIdx].messages.remove(at: msgIdx)
                 }
                 pendingForegroundResumeSessionID = sessionID
-                bannerError = "后台期间网络闪断，切回前台将自动续连重试..."
+                mutateRuntime(for: sessionID) {
+                    $0.bannerError = "后台期间网络闪断，切回前台将自动续连重试..."
+                }
                 return SingleStepStreamOutcome(succeeded: false, messageIndex: nil, orderedToolCalls: [])
             }
 
             let detailed = OpenAIClient.detailedErrorDescription(error)
-            bannerError = detailed
+            mutateRuntime(for: sessionID) { $0.bannerError = detailed }
             if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
                msgIdx < sessions[sIdx].messages.count {
                 sessions[sIdx].messages[msgIdx].isStreaming = false
                 if sessions[sIdx].messages[msgIdx].content.isEmpty {
                     sessions[sIdx].messages[msgIdx].content = "请求失败：\(detailed)"
                 } else if isTransient {
-                    sessions[sIdx].messages[msgIdx].content += "\n\n*(网络连接中断，可点下方「重新生成」或发消息让 Agent 继续)*"
+                    sessions[sIdx].messages[msgIdx].content += "\n\n*(网络连接中断，可点下方「重写」或发消息让 Agent 继续)*"
                 }
             }
             return SingleStepStreamOutcome(succeeded: false, messageIndex: msgIdx, orderedToolCalls: [])
@@ -977,27 +1333,26 @@ final class AgentEngine: ObservableObject {
         sessions[sIdx].messages[msgIdx].isStreaming = false
         sessions[sIdx].updatedAt = Date()
 
-        let orderedCalls = toolBuilders.keys.sorted().compactMap { key -> (id: String, name: String, args: String)? in
+        let orderedCalls = orderedToolIndices.compactMap { key -> (id: String, name: String, args: String)? in
             guard let b = toolBuilders[key], !b.name.isEmpty else { return nil }
             return b
         }
         return SingleStepStreamOutcome(succeeded: true, messageIndex: msgIdx, orderedToolCalls: orderedCalls)
     }
 
-    /// Executes a turn's tool calls: fans out contiguous read-only parallel-safe tools concurrently
-    /// while executing mutating / interactive tools sequentially with optional approval gates & loop guards.
     private func executeToolCallsBatch(
         orderedCalls: [(id: String, name: String, args: String)],
         sessionID: UUID,
         msgIdx: Int,
         workspace: String,
-        settings: AppSettings,
+        baseSettings: AppSettings,
+        startingPolicy: ApprovalPolicy,
         skills: [AgentSkill],
         callSignatureCounts: inout [String: Int],
         consecutiveToolFailures: inout Int
     ) async {
         guard !Task.isCancelled else { return }
-        // Initialize all records upfront so cards render cleanly in order
+
         for (pos, call) in orderedCalls.enumerated() {
             let rec = ToolCallRecord(
                 id: call.id,
@@ -1013,12 +1368,13 @@ final class AgentEngine: ObservableObject {
         while cursor < orderedCalls.count {
             if Task.isCancelled { break }
 
-            // Collect a contiguous batch of parallel-safe, non-approval tools
+            let livePolicy = effectiveApprovalPolicy(startingPolicy: startingPolicy)
+
             var batchIndices: [Int] = []
             while cursor < orderedCalls.count {
                 let c = orderedCalls[cursor]
                 let safe = AgentToolRegistry.shared.isParallelSafe(toolName: c.name)
-                    && !AgentToolRegistry.shared.requiresApproval(toolName: c.name, policy: settings.approvalPolicy)
+                    && !AgentToolRegistry.shared.requiresApproval(toolName: c.name, policy: livePolicy)
                 if safe {
                     batchIndices.append(cursor)
                     cursor += 1
@@ -1028,7 +1384,6 @@ final class AgentEngine: ObservableObject {
             }
 
             if !batchIndices.isEmpty {
-                // Separate doom-loop blocked calls from real parallel calls
                 var executableBatch: [(pos: Int, call: (id: String, name: String, args: String), startedAt: Date)] = []
                 var batchResults: [Int: ToolExecutionResult] = [:]
 
@@ -1042,9 +1397,7 @@ final class AgentEngine: ObservableObject {
                     if seenCount >= 3 {
                         batchResults[pos] = ToolExecutionResult(
                             output: "[Harness 防死循环保护] 你已连续 \(seenCount) 次使用完全相同的参数调用 `\(call.name)`。请勿重复同一调用，请更换关键词/策略或直接基于已有信息总结回复。",
-                            isError: true,
-                            updatedPlan: nil,
-                            didModifyWorkspace: false
+                            isError: true
                         )
                     } else {
                         executableBatch.append((pos: pos, call: call, startedAt: Date()))
@@ -1052,9 +1405,9 @@ final class AgentEngine: ObservableObject {
                 }
 
                 if executableBatch.count > 1 {
-                    liveFocusText = "正在并行执行 \(executableBatch.count) 个只读工具..."
+                    mutateRuntime(for: sessionID) { $0.liveFocusText = "正在并行执行 \(executableBatch.count) 个只读工具..." }
                 } else if let first = executableBatch.first {
-                    liveFocusText = AgentToolRegistry.shared.focusLabel(for: first.call.name)
+                    mutateRuntime(for: sessionID) { $0.liveFocusText = AgentToolRegistry.shared.focusLabel(for: first.call.name) }
                 }
 
                 let batchStartTime = Date()
@@ -1069,7 +1422,7 @@ final class AgentEngine: ObservableObject {
                                     toolName: name,
                                     argumentsJSON: rawArgs,
                                     workspace: workspace,
-                                    settings: settings,
+                                    settings: baseSettings,
                                     skills: skills
                                 )
                                 return (pos, res)
@@ -1087,11 +1440,10 @@ final class AgentEngine: ObservableObject {
                     }
                 }
 
-                // Commit tool records and append role:.tool messages strictly in deterministic order
                 for pos in batchIndices {
                     let call = orderedCalls[pos]
                     let rawArgs = call.args.isEmpty ? "{}" : call.args
-                    var result = batchResults[pos] ?? ToolExecutionResult(output: "工具执行被中断。", isError: true, updatedPlan: nil, didModifyWorkspace: false)
+                    var result = batchResults[pos] ?? ToolExecutionResult(output: "工具执行被中断。", isError: true)
 
                     if result.isError {
                         consecutiveToolFailures += 1
@@ -1118,19 +1470,12 @@ final class AgentEngine: ObservableObject {
                         finishedAt: Date()
                     )
                     updateToolRecord(sessionID: sessionID, msgIdx: msgIdx, tcPosition: pos, record: rec)
-
-                    let toolMsg = ChatMessage(
-                        role: .tool,
-                        content: result.output,
-                        toolCallID: call.id,
-                        toolName: call.name
-                    )
-                    appendMessage(toolMsg, toSession: sessionID)
+                    appendMessage(ChatMessage(role: .tool, content: result.output, toolCallID: call.id, toolName: call.name), toSession: sessionID)
                 }
                 continue
             }
 
-            // Execute single sequential (mutating / approval / plan) tool call
+            // Execute single sequential (mutating / approval / plan / ask_user) tool call
             let pos = cursor
             cursor += 1
             let call = orderedCalls[pos]
@@ -1144,7 +1489,6 @@ final class AgentEngine: ObservableObject {
             )
             updateToolRecord(sessionID: sessionID, msgIdx: msgIdx, tcPosition: pos, record: record)
 
-            // Doom-loop check for repeated mutating/plan calls too
             let sig = AgentToolRegistry.shared.canonicalArgsSignature(toolName: call.name, rawJSON: rawArgs)
             let seenCount = (callSignatureCounts[sig] ?? 0) + 1
             callSignatureCounts[sig] = seenCount
@@ -1158,17 +1502,17 @@ final class AgentEngine: ObservableObject {
                 continue
             }
 
-            // Special interactive tool: ask_user (pauses neatly for structured user reply)
+            // Interactive question tool: ask_user
             if call.name == "ask_user" {
                 let args = AgentToolRegistry.shared.parseJSONObject(rawArgs)
                 let question = (args["question"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "请确认下一步操作："
                 let options = (args["options"] as? [String] ?? []).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
                 record.status = .awaitingApproval
-                liveFocusText = "等待你回答问题..."
+                mutateRuntime(for: sessionID) { $0.liveFocusText = "等待你回答问题..." }
                 updateToolRecord(sessionID: sessionID, msgIdx: msgIdx, tcPosition: pos, record: record)
 
-                let answer = await waitForUserQuestion(toolCallID: record.id, question: question, options: options)
+                let answer = await waitForUserQuestion(sessionID: sessionID, toolCallID: record.id, question: question, options: options)
                 guard !Task.isCancelled else { return }
 
                 record.status = .completed
@@ -1180,17 +1524,29 @@ final class AgentEngine: ObservableObject {
                 continue
             }
 
-            if AgentToolRegistry.shared.requiresApproval(toolName: call.name, policy: settings.approvalPolicy) {
+            // Re-evaluate live stricter policy right before executing every mutating tool
+            let currentEffectivePolicy = effectiveApprovalPolicy(startingPolicy: startingPolicy)
+            var expectedFingerprint: String? = nil
+
+            if AgentToolRegistry.shared.requiresApproval(toolName: call.name, policy: currentEffectivePolicy) {
+                let preDiff = AgentToolRegistry.shared.makeDiffAnalysis(toolName: call.name, argumentsJSON: rawArgs, workspace: workspace)
+                expectedFingerprint = preDiff?.baseFingerprint
+
                 record.status = .awaitingApproval
-                liveFocusText = "等待你确认工具：\(record.displayTitle)"
+                record.diffSummary = preDiff?.summary
+                record.diffPreview = preDiff?.preview
+                record.fullDiffPreview = preDiff?.fullPreview
+                mutateRuntime(for: sessionID) { $0.liveFocusText = "等待你确认工具：\(record.displayTitle)" }
                 updateToolRecord(sessionID: sessionID, msgIdx: msgIdx, tcPosition: pos, record: record)
 
                 let decision = await waitForUserApproval(
+                    sessionID: sessionID,
                     toolCallID: record.id,
                     toolName: record.toolName,
                     displayTitle: record.displayTitle,
                     argsJSON: record.argumentsJSON,
-                    workspace: workspace
+                    workspace: workspace,
+                    diff: preDiff
                 )
 
                 guard !Task.isCancelled else { return }
@@ -1213,14 +1569,15 @@ final class AgentEngine: ObservableObject {
                 updateToolRecord(sessionID: sessionID, msgIdx: msgIdx, tcPosition: pos, record: record)
             }
 
-            liveFocusText = AgentToolRegistry.shared.focusLabel(for: call.name)
+            mutateRuntime(for: sessionID) { $0.liveFocusText = AgentToolRegistry.shared.focusLabel(for: call.name) }
 
             var result = await AgentToolRegistry.shared.execute(
                 toolName: call.name,
                 argumentsJSON: record.argumentsJSON,
                 workspace: workspace,
-                settings: settings,
-                skills: skills
+                settings: baseSettings,
+                skills: skills,
+                expectedFingerprint: expectedFingerprint
             )
             guard !Task.isCancelled else { return }
 
@@ -1233,7 +1590,9 @@ final class AgentEngine: ObservableObject {
                         updatedPlan: result.updatedPlan,
                         didModifyWorkspace: result.didModifyWorkspace,
                         diffSummary: result.diffSummary,
-                        diffPreview: result.diffPreview
+                        diffPreview: result.diffPreview,
+                        fullDiffPreview: result.fullDiffPreview,
+                        fileChangeRecord: result.fileChangeRecord
                     )
                 }
             } else {
@@ -1244,8 +1603,10 @@ final class AgentEngine: ObservableObject {
             record.isError = result.isError
             record.status = result.isError ? .failed : .completed
             record.finishedAt = Date()
-            record.diffSummary = result.diffSummary
-            record.diffPreview = result.diffPreview
+            record.diffSummary = result.diffSummary ?? record.diffSummary
+            record.diffPreview = result.diffPreview ?? record.diffPreview
+            record.fullDiffPreview = result.fullDiffPreview ?? record.fullDiffPreview
+            record.fileChangeID = result.fileChangeRecord?.id
             updateToolRecord(sessionID: sessionID, msgIdx: msgIdx, tcPosition: pos, record: record)
 
             if let newPlan = result.updatedPlan,
@@ -1276,9 +1637,9 @@ final class AgentEngine: ObservableObject {
         sessions[sIdx].updatedAt = Date()
     }
 
-    private func finishPendingMessage() {
-        let index = activeSessionIndex
-        guard let last = sessions[index].messages.lastIndex(where: { $0.role == .assistant }) else { return }
+    private func finishPendingMessage(in sessionID: UUID) {
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
+              let last = sessions[index].messages.lastIndex(where: { $0.role == .assistant }) else { return }
         var message = sessions[index].messages[last]
         var changed = message.isStreaming
         message.isStreaming = false
@@ -1298,10 +1659,6 @@ final class AgentEngine: ObservableObject {
 
     private func persistSession(_ session: ConversationSession, immediate: Bool = false) {
         StorageService.shared.scheduleSaveSession(session, orderedIDs: sessions.map { $0.id }, immediate: immediate)
-    }
-
-    private func persistSessions() {
-        persistSession(activeSession, immediate: false)
     }
 
     // MARK: - System Prompt & OpenAI Payload Builder
@@ -1358,7 +1715,6 @@ final class AgentEngine: ObservableObject {
             }
         }
 
-        // Antigravity-compatible <available_skills> progressive disclosure + pinned skills
         if !skills.isEmpty {
             if mode == .agent {
                 var skillLines: [String] = [
@@ -1428,12 +1784,10 @@ final class AgentEngine: ObservableObject {
         let toolSchemaReserve = hasTools ? 7_000 : 0
         let inputBudget = max(24_000, totalCapacity - instructionsLength - outputReserve - toolSchemaReserve)
 
-        // Allow up to 80 recent messages, then dynamically trim on user-turn boundaries to fit inputBudget
         let messages = Array(session.messages.suffix(80))
         let userIndicesAll = messages.indices.filter { messages[$0].role == .user }
         let fullFidelityUserStart = userIndicesAll.count >= 2 ? userIndicesAll[userIndicesAll.count - 2] : 0
 
-        // Calculate realistic message cost factoring in aged tool compaction
         let rawCosts: [Int] = messages.enumerated().map { idx, msg in
             let isAgedTool = msg.role == .tool && idx < fullFidelityUserStart
             let cap = isAgedTool ? 1_200 : (msg.role == .tool ? 14_000 : 20_000)
@@ -1452,21 +1806,17 @@ final class AgentEngine: ObservableObject {
         let slice = Array(messages.dropFirst(start))
         let usageRatio = Double(totalCost + instructionsLength + toolSchemaReserve) / Double(max(1, totalCapacity - outputReserve))
         let usagePct = min(100, max(1, Int(usageRatio * 100.0)))
-        self.lastContextUsagePercent = usagePct
+        mutateRuntime(for: session.id) { $0.lastContextUsagePercent = usagePct }
 
-        // Switch to tighter tool folding when context pressure exceeds 72%
         let tightCompaction = usageRatio >= 0.72
-
         let sliceUserIndices = slice.indices.filter { slice[$0].role == .user }
         let fullFidelityThreshold = sliceUserIndices.count >= 2 ? sliceUserIndices[sliceUserIndices.count - 2] : 0
 
-        // Only send full Vision Base64 images for the most recent 2 user messages containing images
         let imageUserIndices = slice.indices.filter {
             slice[$0].role == .user && !slice[$0].attachments.isEmpty
         }
         let allowedFullImageIndices = Set(imageUserIndices.suffix(2))
 
-        // Collect tool call IDs that actually have matching outputs inside this slice
         let availableOutputIDs: Set<String> = Set(slice.compactMap { msg in
             msg.role == .tool ? msg.toolCallID : nil
         })

@@ -345,7 +345,7 @@ struct SkillsView: View {
 
 // MARK: - Skill Detail & Editor Sheet
 
-private struct SkillEditorSheet: View {
+struct SkillEditorSheet: View {
     @Environment(\.presentationMode) private var presentationMode
     @State var skill: AgentSkill
     let onSave: (AgentSkill) -> Void

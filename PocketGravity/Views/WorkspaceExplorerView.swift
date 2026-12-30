@@ -147,9 +147,40 @@ struct WorkspaceExplorerView: View {
                         .onDelete { offsets in
                             for idx in offsets {
                                 let item = engine.currentWorkspaceFiles[idx]
-                                _ = try? WorkspaceManager.shared.deleteFile(workspace: engine.activeWorkspaceName, relativePath: item.relativePath)
+                                _ = try? WorkspaceManager.shared.deleteFile(
+                                    workspace: engine.activeWorkspaceName,
+                                    relativePath: item.relativePath,
+                                    allowDirectory: item.isDirectory
+                                )
                             }
                             engine.refreshWorkspaceData()
+                        }
+                    }
+                }
+
+                // Recoverable recent file changes for this workspace (1-tap undo)
+                let wsChanges = engine.recentFileChanges.filter { $0.workspace == engine.activeWorkspaceName && !$0.undone }
+                if !wsChanges.isEmpty {
+                    Section(header: Text("近期修改历史（可撤销）")) {
+                        ForEach(wsChanges.prefix(6)) { rec in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(rec.relativePath)
+                                        .font(.system(size: 13.5, weight: .medium, design: .monospaced))
+                                        .foregroundColor(PGTheme.primaryText)
+                                        .lineLimit(1)
+                                    Text("\(rec.toolName) · \(rec.diffSummary ?? "") · \(KettuRelativeTime.string(from: rec.timestamp))")
+                                        .font(.caption2)
+                                        .foregroundColor(PGTheme.secondaryText)
+                                }
+                                Spacer()
+                                Button("撤销") {
+                                    engine.undoFileChange(rec)
+                                }
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(PGTheme.controlBlue)
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
                 }

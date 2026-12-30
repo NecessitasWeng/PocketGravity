@@ -1,12 +1,14 @@
 import Foundation
 
-/// Sharded, asynchronous background persistence layer.
-/// - Stores each ConversationSession in its own atomic file (`sessions/<uuid>.json`) + lightweight order manifest
-///   so editing one chat NEVER re-serializes all historical chats on the main thread.
-/// - Debounces burst writes on a dedicated serial `.utility` queue and supports immediate `flushSync()` on app backgrounding.
-/// - Automatically migrates legacy monolithic `sessions.json` and inline Base64 images on first launch with zero data loss.
+/// Sharded, failure-safe asynchronous background persistence layer.
+/// - Stores each ConversationSession in its own atomic file (`sessions/<uuid>.json`) + lightweight order manifest.
+/// - Startup recovery skips already-loaded UUIDs by filename BEFORE reading disk or decoding JSON.
+/// - Retains failed dirty entries in memory on write errors and reports persistence errors to the UI for retry.
 final class StorageService {
     static let shared = StorageService()
+
+    /// Invoked on the main queue whenever a disk write fails (nil when recovered cleanly).
+    var onPersistenceError: ((String?) -> Void)?
 
     private let baseDirectory: URL
     private let sessionsDirectory: URL
@@ -16,6 +18,7 @@ final class StorageService {
     private var pendingOrderIDs: [UUID]?
     private var pendingDeletedIDs = Set<UUID>()
     private var debounceWorkItem: DispatchWorkItem?
+    private var lastReportedHadError = false
 
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -99,14 +102,19 @@ final class StorageService {
                 }
             }
 
-            // Recover any stray session json not listed in order manifest
+            // Recover stray session JSON files ONLY for UUID filenames not already loaded
             if let files = try? fm.contentsOfDirectory(at: sessionsDirectory, includingPropertiesForKeys: nil) {
                 for url in files where url.pathExtension == "json" {
+                    let stem = url.deletingPathExtension().lastPathComponent
+                    if let fileUUID = UUID(uuidString: stem), seen.contains(fileUUID) {
+                        continue
+                    }
                     if let data = try? Data(contentsOf: url),
                        var session = try? dec.decode(ConversationSession.self, from: data),
                        !seen.contains(session.id) {
                         _ = offloadLegacyAttachmentsIfNeeded(&session)
                         loaded.append(session)
+                        seen.insert(session.id)
                     }
                 }
             }
@@ -128,7 +136,6 @@ final class StorageService {
             if let orderData = try? enc.encode(ids) {
                 try? orderData.write(to: orderURL, options: .atomic)
             }
-            // Keep backup instead of deleting immediately for safety
             let backupURL = baseDirectory.appendingPathComponent("sessions.legacy.bak")
             try? fm.removeItem(at: backupURL)
             try? fm.moveItem(at: legacyURL, to: backupURL)
@@ -172,6 +179,13 @@ final class StorageService {
         }
     }
 
+    /// Retries any previously failed disk writes immediately.
+    func retryPendingSaves() {
+        ioQueue.async { [weak self] in
+            self?.performFlushLocked()
+        }
+    }
+
     /// Synchronously drains all queued disk writes (call on app background/resign active).
     func flushSync() {
         ioQueue.sync {
@@ -201,33 +215,64 @@ final class StorageService {
         ioQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
+    /// Writes pending changes atomically and RETAINS any entry whose disk write fails so no session is silently lost.
     private func performFlushLocked() {
         let enc = makeEncoder()
         let fm = FileManager.default
+        var errors: [String] = []
 
         if !pendingDeletedIDs.isEmpty {
+            var stillPendingDeletes = Set<UUID>()
             for id in pendingDeletedIDs {
-                try? fm.removeItem(at: sessionFileURL(for: id))
+                let target = sessionFileURL(for: id)
+                if fm.fileExists(atPath: target.path) {
+                    do {
+                        try fm.removeItem(at: target)
+                    } catch {
+                        stillPendingDeletes.insert(id)
+                        errors.append(error.localizedDescription)
+                    }
+                }
             }
-            pendingDeletedIDs.removeAll()
+            pendingDeletedIDs = stillPendingDeletes
         }
 
         if !pendingSessions.isEmpty {
-            let batch = pendingSessions
-            pendingSessions.removeAll()
-            for (id, var session) in batch {
+            var failedSessions: [UUID: ConversationSession] = [:]
+            for (id, var session) in pendingSessions {
                 _ = offloadLegacyAttachmentsIfNeeded(&session)
-                if let data = try? enc.encode(session) {
-                    try? data.write(to: sessionFileURL(for: id), options: .atomic)
+                do {
+                    let data = try enc.encode(session)
+                    try data.write(to: sessionFileURL(for: id), options: .atomic)
+                } catch {
+                    failedSessions[id] = session
+                    errors.append(error.localizedDescription)
                 }
             }
+            pendingSessions = failedSessions
         }
 
         if let ids = pendingOrderIDs {
-            pendingOrderIDs = nil
             let orderURL = baseDirectory.appendingPathComponent("sessions_order.json")
-            if let data = try? enc.encode(ids) {
-                try? data.write(to: orderURL, options: .atomic)
+            do {
+                let data = try enc.encode(ids)
+                try data.write(to: orderURL, options: .atomic)
+                pendingOrderIDs = nil
+            } catch {
+                errors.append(error.localizedDescription)
+            }
+        }
+
+        if let firstErr = errors.first {
+            lastReportedHadError = true
+            let msg = "会话保存失败（已保留在内存中，请检查剩余空间后重试）：\(firstErr)"
+            DispatchQueue.main.async { [weak self] in
+                self?.onPersistenceError?(msg)
+            }
+        } else if lastReportedHadError {
+            lastReportedHadError = false
+            DispatchQueue.main.async { [weak self] in
+                self?.onPersistenceError?(nil)
             }
         }
     }
@@ -259,8 +304,15 @@ final class StorageService {
         ioQueue.async { [weak self] in
             guard let self = self else { return }
             let url = self.baseDirectory.appendingPathComponent(filename)
-            guard let data = try? self.makeEncoder(pretty: true).encode(value) else { return }
-            try? data.write(to: url, options: .atomic)
+            do {
+                let data = try self.makeEncoder(pretty: true).encode(value)
+                try data.write(to: url, options: .atomic)
+            } catch {
+                let msg = "配置保存失败（\(filename)）：\(error.localizedDescription)"
+                DispatchQueue.main.async { [weak self] in
+                    self?.onPersistenceError?(msg)
+                }
+            }
         }
     }
 }

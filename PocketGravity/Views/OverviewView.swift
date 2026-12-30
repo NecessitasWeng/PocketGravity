@@ -1,38 +1,42 @@
 import SwiftUI
 
-/// Kettu-inspired Overview / Multi-Workspace Inbox (iOS 15.0+ native):
-/// Solid monochrome active filter pills, "Needs you" section with fox-orange glyphs,
-/// active plan steps, and recent activity across all workspaces.
+/// Kettu-inspired Task Management Center (iOS 15.0+ native):
+/// Prioritizes actionable Agent states in clear operational order:
+/// 1. 待你处理 (Needs You — approvals & questions across any session)
+/// 2. 运行中 (Running — active run with live focus & stop shortcut)
+/// 3. 异常与中断 (Failed / Interrupted — with 1-tap Retry right from Overview)
+/// 4. 最近完成 (Recently Completed runs)
+/// 5. 任务计划 & 最近文件变更（支持一键撤销）
 struct OverviewView: View {
     @ObservedObject var engine: AgentEngine
 
-    let onOpenSession: (UUID) -> Void
+    let onOpenSession: (UUID, UUID?) -> Void
     let onOpenSettings: () -> Void
     let onOpenSearch: () -> Void
 
     private enum FilterTab: String, CaseIterable, Identifiable {
         case all = "全部"
-        case approvals = "待确认"
-        case questions = "提问"
+        case attention = "待处理"
+        case running = "运行中"
+        case failed = "异常"
         case plans = "计划"
-        case sessions = "会话"
+        case changes = "变更"
         var id: String { rawValue }
     }
 
     @State private var activeFilter: FilterTab = .all
 
-    private var approvalCount: Int { engine.pendingApproval != nil ? 1 : 0 }
-    private var questionCount: Int { engine.pendingQuestion != nil ? 1 : 0 }
-    private var allPlanPairs: [(session: ConversationSession, step: PlanStep)] {
+    private var attentionSessions: [ConversationSession] { engine.attentionSessions }
+    private var runningSession: ConversationSession? { engine.runningSession }
+    private var failedSessions: [ConversationSession] { engine.failedSessions }
+    private var completedSessions: [ConversationSession] { engine.recentlyCompletedSessions }
+    private var activeChanges: [FileChangeRecord] {
+        engine.recentFileChanges.filter { !$0.undone }
+    }
+    private var activePlanPairs: [(session: ConversationSession, step: PlanStep)] {
         engine.sessions.flatMap { s in
-            s.planSteps.map { (session: s, step: $0) }
+            s.planSteps.filter { $0.status != .done || activeFilter == .plans }.map { (session: s, step: $0) }
         }
-    }
-    private var sortedSessions: [ConversationSession] {
-        engine.sessions.sorted { $0.updatedAt > $1.updatedAt }
-    }
-    private var totalBadgeCount: Int {
-        approvalCount + questionCount + allPlanPairs.count + sortedSessions.count
     }
 
     var body: some View {
@@ -41,24 +45,36 @@ struct OverviewView: View {
             filterPillsBar
 
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 18) {
-                    if shouldShowNeedsYou {
+                VStack(alignment: .leading, spacing: 20) {
+                    if showAttention {
                         needsYouSection
                     }
 
-                    if shouldShowPlans {
+                    if showRunning, let running = runningSession {
+                        runningSection(running)
+                    }
+
+                    if showFailed {
+                        failedSection
+                    }
+
+                    if showPlans {
                         plansSection
                     }
 
-                    if shouldShowSessions {
-                        sessionsSection
+                    if showCompleted {
+                        recentlyCompletedSection
                     }
 
-                    if !shouldShowNeedsYou && !shouldShowPlans && !shouldShowSessions {
+                    if showChanges {
+                        recentFileChangesSection
+                    }
+
+                    if !showAttention && !(showRunning && runningSession != nil) && !showFailed && !showPlans && !showCompleted && !showChanges {
                         emptyStateView
                     }
 
-                    Color.clear.frame(height: 120)
+                    Color.clear.frame(height: 124)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
@@ -67,18 +83,28 @@ struct OverviewView: View {
         .background(PGTheme.canvasBackground.ignoresSafeArea())
     }
 
-    private var shouldShowNeedsYou: Bool {
-        let hasApproval = engine.pendingApproval != nil && (activeFilter == .all || activeFilter == .approvals)
-        let hasQuestion = engine.pendingQuestion != nil && (activeFilter == .all || activeFilter == .questions)
-        return hasApproval || hasQuestion
+    private var showAttention: Bool {
+        !attentionSessions.isEmpty && (activeFilter == .all || activeFilter == .attention)
     }
 
-    private var shouldShowPlans: Bool {
-        !allPlanPairs.isEmpty && (activeFilter == .all || activeFilter == .plans)
+    private var showRunning: Bool {
+        runningSession != nil && (activeFilter == .all || activeFilter == .running)
     }
 
-    private var shouldShowSessions: Bool {
-        !sortedSessions.isEmpty && (activeFilter == .all || activeFilter == .sessions)
+    private var showFailed: Bool {
+        !failedSessions.isEmpty && (activeFilter == .all || activeFilter == .failed)
+    }
+
+    private var showPlans: Bool {
+        !activePlanPairs.isEmpty && (activeFilter == .plans || (activeFilter == .all && activePlanPairs.contains { $0.step.status != .done }))
+    }
+
+    private var showCompleted: Bool {
+        !completedSessions.isEmpty && activeFilter == .all
+    }
+
+    private var showChanges: Bool {
+        !activeChanges.isEmpty && (activeFilter == .changes || activeFilter == .all)
     }
 
     // MARK: - Top Chrome
@@ -113,7 +139,7 @@ struct OverviewView: View {
         .padding(.bottom, 10)
     }
 
-    // MARK: - Filter Pills (Kettu Screen 2 Exact Pattern)
+    // MARK: - Filter Pills
 
     private var filterPillsBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -149,146 +175,305 @@ struct OverviewView: View {
 
     private func countForTab(_ tab: FilterTab) -> Int {
         switch tab {
-        case .all: return totalBadgeCount
-        case .approvals: return approvalCount
-        case .questions: return questionCount
-        case .plans: return allPlanPairs.count
-        case .sessions: return sortedSessions.count
+        case .all:
+            return attentionSessions.count + (runningSession != nil ? 1 : 0) + failedSessions.count + completedSessions.count
+        case .attention:
+            return attentionSessions.count
+        case .running:
+            return runningSession != nil ? 1 : 0
+        case .failed:
+            return failedSessions.count
+        case .plans:
+            return engine.sessions.reduce(0) { $0 + $1.planSteps.count }
+        case .changes:
+            return activeChanges.count
         }
     }
 
-    // MARK: - Needs You Section
+    // MARK: - 1. Needs You Section
 
     private var needsYouSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(PGTheme.limitWarn)
-                    .frame(width: 7, height: 7)
-                Text("待你处理")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(PGTheme.secondaryText)
-                Text("\(engine.needsUserAttentionCount)")
-                    .font(.system(size: 12.5, design: .monospaced))
-                    .foregroundColor(PGTheme.faintText)
-            }
-            .padding(.bottom, 2)
+            sectionHeader(dotColor: PGTheme.attentionDot, title: "待你处理", count: attentionSessions.count)
 
-            if let approval = engine.pendingApproval, activeFilter == .all || activeFilter == .approvals {
-                inboxRow(
-                    icon: "sparkle",
-                    iconColor: PGTheme.foxOrange,
-                    title: "\(approval.toolName) · \(approval.displayTitle)",
-                    subtitleTag: "需授权",
-                    subtitleColor: PGTheme.dangerStrong,
-                    subtitleBody: approval.diffSummary ?? engine.activeSession.title,
-                    timeText: "现在",
-                    workspaceTag: engine.activeWorkspaceName,
-                    isMonospacedTitle: true,
-                    action: { onOpenSession(engine.activeSessionID) }
-                )
+            ForEach(attentionSessions) { session in
+                let rt = engine.runtime(for: session.id)
+                if let approval = rt.pendingApproval {
+                    taskRow(
+                        icon: "sparkle",
+                        iconColor: PGTheme.foxOrange,
+                        title: "\(session.title) · \(approval.displayTitle)",
+                        tag: "待审批",
+                        tagColor: PGTheme.attentionText,
+                        detail: approval.diffSummary ?? approval.toolName,
+                        timeText: "现在",
+                        workspaceTag: rt.pinnedWorkspace ?? session.workspaceName,
+                        action: { onOpenSession(session.id, nil) }
+                    )
+                } else if let q = rt.pendingQuestion {
+                    taskRow(
+                        icon: "questionmark.bubble.fill",
+                        iconColor: PGTheme.controlBlue,
+                        title: "\(session.title) · 等待回答",
+                        tag: "提问",
+                        tagColor: PGTheme.attentionText,
+                        detail: q.question,
+                        timeText: "现在",
+                        workspaceTag: rt.pinnedWorkspace ?? session.workspaceName,
+                        action: { onOpenSession(session.id, nil) }
+                    )
+                }
             }
+        }
+    }
 
-            if let q = engine.pendingQuestion, activeFilter == .all || activeFilter == .questions {
-                inboxRow(
-                    icon: "questionmark.bubble.fill",
-                    iconColor: PGTheme.controlBlue,
-                    title: q.question,
-                    subtitleTag: "提问",
-                    subtitleColor: PGTheme.attentionText,
-                    subtitleBody: q.options.isEmpty ? engine.activeSession.title : "\(q.options.count) 个预设选项",
-                    timeText: "现在",
-                    workspaceTag: engine.activeWorkspaceName,
-                    isMonospacedTitle: false,
-                    action: { onOpenSession(engine.activeSessionID) }
+    // MARK: - 2. Running Section
+
+    private func runningSection(_ session: ConversationSession) -> some View {
+        let rt = engine.runtime(for: session.id)
+        return VStack(alignment: .leading, spacing: 6) {
+            sectionHeader(dotColor: PGTheme.foxOrange, title: "运行中", count: 1)
+
+            HStack(spacing: 10) {
+                Button(action: { onOpenSession(session.id, nil) }) {
+                    HStack(alignment: .top, spacing: 11) {
+                        ProgressView()
+                            .scaleEffect(0.72)
+                            .frame(width: 24, height: 24)
+                            .padding(.top, 1)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(session.title)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(PGTheme.primaryText)
+                                    .lineLimit(1)
+                                if rt.currentStepIndex > 0 {
+                                    Text("步 \(rt.currentStepIndex)/\(engine.settings.maxAgentSteps)")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(PGTheme.tertiaryText)
+                                }
+                                Spacer()
+                            }
+
+                            Text(rt.liveFocusText.isEmpty ? "Agent 正在执行任务..." : rt.liveFocusText)
+                                .font(.system(size: 12.5))
+                                .foregroundColor(PGTheme.secondaryText)
+                                .lineLimit(1)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button(action: { engine.stopGenerating(for: session.id) }) {
+                    Text("停止")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(PGTheme.dangerStrong)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(PGTheme.dangerTint)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.vertical, 10)
+            .overlay(
+                Rectangle()
+                    .fill(PGTheme.subtleBorder)
+                    .frame(height: 0.6),
+                alignment: .bottom
+            )
+        }
+    }
+
+    // MARK: - 3. Failed / Interrupted Section (with 1-tap Retry)
+
+    private var failedSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionHeader(dotColor: PGTheme.dangerStrong, title: "异常与中断", count: failedSessions.count)
+
+            ForEach(failedSessions) { session in
+                let err = engine.runtime(for: session.id).bannerError ?? "执行中断"
+                HStack(spacing: 10) {
+                    Button(action: { onOpenSession(session.id, nil) }) {
+                        HStack(alignment: .top, spacing: 11) {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundColor(PGTheme.dangerStrong)
+                                .frame(width: 24, height: 24)
+                                .padding(.top, 1)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(session.title)
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundColor(PGTheme.primaryText)
+                                    .lineLimit(1)
+                                Text(err)
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(PGTheme.dangerStrong)
+                                    .lineLimit(2)
+                            }
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: {
+                        onOpenSession(session.id, nil)
+                        engine.retryLastOperation(for: session.id)
+                    }) {
+                        Text("重试")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(PGTheme.primaryButtonInk)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(PGTheme.primaryButtonBg)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 9)
+                .overlay(
+                    Rectangle()
+                        .fill(PGTheme.subtleBorder)
+                        .frame(height: 0.6),
+                    alignment: .bottom
                 )
             }
         }
     }
 
-    // MARK: - Active Plan Steps Section
+    // MARK: - 4. Active Plans Section
 
     private var plansSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(PGTheme.controlBlue)
-                    .frame(width: 7, height: 7)
-                Text("任务执行计划")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(PGTheme.secondaryText)
-                Text("\(allPlanPairs.count)")
-                    .font(.system(size: 12.5, design: .monospaced))
-                    .foregroundColor(PGTheme.faintText)
-            }
-            .padding(.bottom, 2)
+        let items = activeFilter == .plans
+            ? activePlanPairs
+            : activePlanPairs.filter { $0.step.status != .done }
+        return VStack(alignment: .leading, spacing: 6) {
+            sectionHeader(dotColor: PGTheme.controlBlue, title: "任务执行计划", count: items.count)
 
-            ForEach(Array(allPlanPairs.enumerated()), id: \.offset) { _, pair in
-                let step = pair.step
-                inboxRow(
-                    icon: planIcon(step.status),
-                    iconColor: planColor(step.status),
-                    title: step.title,
-                    subtitleTag: planStatusLabel(step.status),
-                    subtitleColor: planColor(step.status),
-                    subtitleBody: pair.session.title,
+            ForEach(Array(items.enumerated()), id: \.offset) { _, pair in
+                taskRow(
+                    icon: planIcon(pair.step.status),
+                    iconColor: planColor(pair.step.status),
+                    title: pair.step.title,
+                    tag: planStatusLabel(pair.step.status),
+                    tagColor: planColor(pair.step.status),
+                    detail: pair.session.title,
                     timeText: KettuRelativeTime.string(from: pair.session.updatedAt),
                     workspaceTag: pair.session.workspaceName,
-                    isMonospacedTitle: false,
-                    action: { onOpenSession(pair.session.id) }
+                    action: { onOpenSession(pair.session.id, nil) }
                 )
             }
         }
     }
 
-    // MARK: - Recent Sessions Stream
+    // MARK: - 5. Recently Completed Section
 
-    private var sessionsSection: some View {
+    private var recentlyCompletedSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(PGTheme.strongBorder)
-                    .frame(width: 7, height: 7)
-                Text("近期会话")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(PGTheme.secondaryText)
-                Text("\(sortedSessions.count)")
-                    .font(.system(size: 12.5, design: .monospaced))
-                    .foregroundColor(PGTheme.faintText)
-            }
-            .padding(.bottom, 2)
+            sectionHeader(dotColor: PGTheme.accentEmerald, title: "最近完成", count: completedSessions.count)
 
-            ForEach(sortedSessions) { session in
-                let isRunningHere = engine.isRunning && session.id == engine.activeSessionID
-                let toolCount = session.messages.reduce(0) { $0 + $1.toolCalls.count }
-                inboxRow(
-                    icon: isRunningHere ? "sun.max.fill" : "bubble.left.and.bubble.right",
-                    iconColor: isRunningHere ? PGTheme.foxOrange : PGTheme.tertiaryText,
+            ForEach(completedSessions.prefix(8)) { session in
+                let rt = engine.runtime(for: session.id)
+                taskRow(
+                    icon: "checkmark.circle.fill",
+                    iconColor: PGTheme.accentEmerald,
                     title: session.title,
-                    subtitleTag: isRunningHere ? "运行中" : session.mode.displayName,
-                    subtitleColor: isRunningHere ? PGTheme.attentionText : PGTheme.secondaryText,
-                    subtitleBody: toolCount > 0 ? "已调用 \(toolCount) 次工具 · \(session.previewText)" : session.previewText,
-                    timeText: KettuRelativeTime.string(from: session.updatedAt),
+                    tag: "已完成",
+                    tagColor: PGTheme.accentEmerald,
+                    detail: rt.lastCompletedSummary ?? session.previewText,
+                    timeText: KettuRelativeTime.string(from: rt.lastCompletedAt ?? session.updatedAt),
                     workspaceTag: session.workspaceName,
-                    isMonospacedTitle: false,
-                    action: { onOpenSession(session.id) }
+                    action: { onOpenSession(session.id, nil) }
                 )
             }
         }
     }
 
-    // MARK: - Reusable Borderless Kettu Inbox Row
+    // MARK: - 6. Recent File Mutations (with 1-tap Undo)
 
-    private func inboxRow(
+    private var recentFileChangesSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionHeader(dotColor: PGTheme.accentViolet, title: "近期文件变更", count: activeChanges.count)
+
+            ForEach(activeChanges.prefix(12)) { rec in
+                HStack(spacing: 10) {
+                    Image(systemName: rec.toolName == "delete_file" ? "trash" : "doc.text.fill")
+                        .font(.system(size: 13.5))
+                        .foregroundColor(rec.toolName == "delete_file" ? PGTheme.dangerStrong : PGTheme.secondaryText)
+                        .frame(width: 24, height: 24)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(rec.relativePath)
+                                .font(.system(size: 14, weight: .medium, design: .monospaced))
+                                .foregroundColor(PGTheme.primaryText)
+                                .lineLimit(1)
+                            if let diff = rec.diffSummary {
+                                Text(diff)
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(PGTheme.accentEmerald)
+                            }
+                        }
+                        Text("\(rec.workspace) · \(rec.toolName) · \(KettuRelativeTime.string(from: rec.timestamp))")
+                            .font(.system(size: 12))
+                            .foregroundColor(PGTheme.tertiaryText)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    Button(action: { engine.undoFileChange(rec) }) {
+                        Text("撤销")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(PGTheme.secondaryText)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(PGTheme.elevatedSurface)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 8)
+                .overlay(
+                    Rectangle()
+                        .fill(PGTheme.subtleBorder)
+                        .frame(height: 0.6),
+                    alignment: .bottom
+                )
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func sectionHeader(dotColor: Color, title: String, count: Int) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(PGTheme.secondaryText)
+            Text("\(count)")
+                .font(.system(size: 12.5, design: .monospaced))
+                .foregroundColor(PGTheme.faintText)
+        }
+        .padding(.bottom, 2)
+    }
+
+    private func taskRow(
         icon: String,
         iconColor: Color,
         title: String,
-        subtitleTag: String,
-        subtitleColor: Color,
-        subtitleBody: String,
+        tag: String,
+        tagColor: Color,
+        detail: String,
         timeText: String,
         workspaceTag: String,
-        isMonospacedTitle: Bool,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
@@ -302,9 +487,7 @@ struct OverviewView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(title)
-                            .font(isMonospacedTitle
-                                  ? .system(size: 14.5, weight: .medium, design: .monospaced)
-                                  : .system(size: 15, weight: .medium))
+                            .font(.system(size: 15, weight: .medium))
                             .foregroundColor(PGTheme.primaryText)
                             .lineLimit(1)
                         Spacer()
@@ -315,19 +498,17 @@ struct OverviewView: View {
 
                     HStack(spacing: 6) {
                         HStack(spacing: 4) {
-                            Text(subtitleTag)
+                            Text(tag)
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(subtitleColor)
+                                .foregroundColor(tagColor)
                             Text("·")
                                 .foregroundColor(PGTheme.faintText)
-                            Text(subtitleBody)
+                            Text(detail)
                                 .font(.system(size: 12))
                                 .foregroundColor(PGTheme.tertiaryText)
                                 .lineLimit(1)
                         }
-
                         Spacer(minLength: 6)
-
                         HStack(spacing: 3) {
                             Image(systemName: "folder")
                                 .font(.system(size: 9.5))
@@ -360,10 +541,10 @@ struct OverviewView: View {
             Image(systemName: "checkmark.circle")
                 .font(.system(size: 32, weight: .light))
                 .foregroundColor(PGTheme.faintText)
-            Text("当前分类暂无待办")
+            Text("当前暂无待处理任务")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundColor(PGTheme.secondaryText)
-            Text("所有 Agent 审批请求、追问与执行计划都会自动汇总在这里。")
+            Text("审批请求、Agent 追问、运行状态、异常中断与可撤销的文件变更都会集中汇总于此。")
                 .font(.caption)
                 .foregroundColor(PGTheme.tertiaryText)
                 .multilineTextAlignment(.center)

@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 
 /// Stores Vision image attachments as binary files on disk instead of inline Base64 inside session JSON,
+/// uses reference-checked deletion so forked/shared sessions never lose images,
 /// and provides an in-memory `NSCache` for fast, stutter-free thumbnail rendering on iOS 15.
 final class AttachmentStore {
     static let shared = AttachmentStore()
@@ -91,9 +92,37 @@ final class AttachmentStore {
         return thumb
     }
 
-    func deleteAttachments(in session: ConversationSession) {
-        let paths = session.messages.flatMap { $0.attachments }.compactMap { $0.localRelativePath }
-        for rel in paths where !rel.isEmpty {
+    /// Reference-safe cleanup: ONLY removes attachment files on disk when NO remaining session,
+    /// draft, or queued prompt still references the same `localRelativePath`.
+    func deleteUnreferencedAttachments(
+        in removedSession: ConversationSession,
+        keeping remainingSessions: [ConversationSession],
+        extraRetainedAttachments: [MessageAttachment] = []
+    ) {
+        var retainedPaths = Set<String>()
+        for session in remainingSessions {
+            for msg in session.messages {
+                for att in msg.attachments {
+                    if let rel = att.localRelativePath, !rel.isEmpty {
+                        retainedPaths.insert(rel)
+                    }
+                }
+            }
+        }
+        for att in extraRetainedAttachments {
+            if let rel = att.localRelativePath, !rel.isEmpty {
+                retainedPaths.insert(rel)
+            }
+        }
+
+        let candidatePaths = Set(
+            removedSession.messages
+                .flatMap { $0.attachments }
+                .compactMap { $0.localRelativePath }
+                .filter { !$0.isEmpty }
+        )
+
+        for rel in candidatePaths where !retainedPaths.contains(rel) {
             let url = fileURL(forRelativePath: rel)
             try? fm.removeItem(at: url)
             thumbnailCache.removeObject(forKey: rel as NSString)

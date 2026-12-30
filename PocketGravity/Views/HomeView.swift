@@ -2,13 +2,14 @@ import SwiftUI
 import UIKit
 
 /// Kettu-inspired Home hub (iOS 15.0+ native):
-/// Floating glass top chrome, editorial greeting + live telemetry, horizontal Agents squircle row,
-/// and collapsible Workspaces & Sessions tree.
+/// - Single-pass grouped Workspaces & Sessions (zero redundant filtering/sorting per workspace)
+/// - Multi-session aware live status badges (shows which exact session is running, waiting, or has draft/queue)
+/// - Debounced 250ms background GlobalSearchSheet locating exact messages & opening matched Skills directly
 struct HomeView: View {
     @ObservedObject var engine: AgentEngine
     @ObservedObject private var usageTracker = UsageTracker.shared
 
-    let onOpenSession: (UUID) -> Void
+    let onOpenSession: (UUID, UUID?) -> Void
     let onCreateSession: (String?) -> Void
     let onOpenSettings: () -> Void
     let onOpenUsage: () -> Void
@@ -29,13 +30,15 @@ struct HomeView: View {
         return engine.workspaces
     }
 
-    private func sessions(in workspace: String) -> [ConversationSession] {
-        engine.sessions
-            .filter { $0.workspaceName == workspace }
-            .sorted { $0.updatedAt > $1.updatedAt }
+    /// Single-pass pre-grouped & sorted sessions map by workspace name.
+    private func buildSessionsByWorkspace() -> [String: [ConversationSession]] {
+        let sorted = engine.sessions.sorted { $0.updatedAt > $1.updatedAt }
+        return Dictionary(grouping: sorted, by: { $0.workspaceName })
     }
 
     var body: some View {
+        let groupedSessions = buildSessionsByWorkspace()
+
         VStack(spacing: 0) {
             topChromeBar
 
@@ -43,10 +46,10 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 22) {
                     greetingHeader
                     agentsStripSection
-                    workspacesTreeSection
+                    workspacesTreeSection(groupedSessions: groupedSessions)
 
-                    // Clearance for the floating glass dock & optional Needs-You bar
-                    Color.clear.frame(height: 120)
+                    // Clearance for the floating glass dock & optional status bar
+                    Color.clear.frame(height: 124)
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 8)
@@ -61,7 +64,7 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - Top Floating Chrome (Avatar + Filter Pill | Overview Badge + Search)
+    // MARK: - Top Floating Chrome
 
     private var topChromeBar: some View {
         HStack(spacing: 10) {
@@ -117,7 +120,7 @@ struct HomeView: View {
                     systemName: "tray.full",
                     size: 36,
                     iconSize: 14,
-                    badgeCount: engine.needsUserAttentionCount
+                    badgeCount: engine.globalNeedsUserAttentionCount + engine.failedSessions.count
                 )
             }
             .buttonStyle(.plain)
@@ -132,7 +135,7 @@ struct HomeView: View {
         .padding(.bottom, 6)
     }
 
-    // MARK: - Editorial Greeting & Live Status Strip
+    // MARK: - Editorial Greeting & Live Telemetry Strip
 
     private var greetingHeader: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -140,26 +143,25 @@ struct HomeView: View {
                 .font(.system(size: 28, weight: .bold))
                 .foregroundColor(PGTheme.primaryText)
 
-            HStack(spacing: 10) {
-                if engine.needsUserAttentionCount > 0 {
-                    Button(action: { onOpenSession(engine.activeSessionID) }) {
+            HStack(spacing: 8) {
+                if let attID = engine.attentionSessionID, engine.globalNeedsUserAttentionCount > 0 {
+                    Button(action: { onOpenSession(attID, nil) }) {
                         HStack(spacing: 4) {
                             Image(systemName: "sparkle")
                                 .font(.system(size: 11, weight: .bold))
                                 .foregroundColor(PGTheme.foxOrange)
-                            Text("\(engine.needsUserAttentionCount) 待你确认")
+                            Text("\(engine.globalNeedsUserAttentionCount) 待你确认")
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundColor(PGTheme.attentionText)
                         }
                     }
                     .buttonStyle(.plain)
 
-                    Text("·")
-                        .foregroundColor(PGTheme.faintText)
+                    Text("·").foregroundColor(PGTheme.faintText)
                 }
 
-                if engine.isRunning {
-                    Button(action: { onOpenSession(engine.activeSessionID) }) {
+                if let runID = engine.activeRunningSessionID {
+                    Button(action: { onOpenSession(runID, nil) }) {
                         HStack(spacing: 4) {
                             Image(systemName: "sun.max.fill")
                                 .font(.system(size: 11, weight: .bold))
@@ -171,8 +173,7 @@ struct HomeView: View {
                     }
                     .buttonStyle(.plain)
 
-                    Text("·")
-                        .foregroundColor(PGTheme.faintText)
+                    Text("·").foregroundColor(PGTheme.faintText)
                 }
 
                 Text("\(engine.sessions.count) 个会话")
@@ -180,8 +181,7 @@ struct HomeView: View {
                     .foregroundColor(PGTheme.tertiaryText)
 
                 if usageTracker.todayRecord.totalTokens > 0 {
-                    Text("·")
-                        .foregroundColor(PGTheme.faintText)
+                    Text("·").foregroundColor(PGTheme.faintText)
                     Button(action: onOpenUsage) {
                         Text("今日 \(UsageTracker.formatTokenCount(usageTracker.todayRecord.totalTokens))")
                             .font(.system(size: 13, design: .monospaced))
@@ -193,7 +193,7 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - Horizontal Agents Squircle Row (Kettu "Bots" Strip)
+    // MARK: - Horizontal Agents Squircle Row
 
     private var agentsStripSection: some View {
         VStack(alignment: .leading, spacing: 11) {
@@ -246,7 +246,7 @@ struct HomeView: View {
 
                                     if isActive {
                                         Circle()
-                                            .fill(engine.needsUserAttentionCount > 0 ? PGTheme.attentionDot : PGTheme.onlineGreen)
+                                            .fill(engine.globalNeedsUserAttentionCount > 0 ? PGTheme.attentionDot : PGTheme.onlineGreen)
                                             .frame(width: 11, height: 11)
                                             .overlay(
                                                 Circle()
@@ -287,9 +287,9 @@ struct HomeView: View {
         return symbols[abs(index) % symbols.count]
     }
 
-    // MARK: - Grouped Workspaces & Sessions Tree (Kettu "Projects" List)
+    // MARK: - Grouped Workspaces & Sessions Tree
 
-    private var workspacesTreeSection: some View {
+    private func workspacesTreeSection(groupedSessions: [String: [ConversationSession]]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 HStack(spacing: 6) {
@@ -329,7 +329,6 @@ struct HomeView: View {
                 }
             }
 
-            // Local Workbench Status Sub-Header (mirrors Kettu's "MacBook Pro · Online")
             HStack(spacing: 6) {
                 Image(systemName: "iphone")
                     .font(.system(size: 11.5, weight: .medium))
@@ -354,22 +353,23 @@ struct HomeView: View {
 
             VStack(spacing: 4) {
                 ForEach(Array(displayedWorkspaces.enumerated()), id: \.element) { idx, ws in
-                    workspaceGroupBlock(workspace: ws, colorIndex: idx)
+                    workspaceGroupBlock(workspace: ws, wsSessions: groupedSessions[ws] ?? [], colorIndex: idx)
                 }
             }
         }
     }
 
-    private func workspaceGroupBlock(workspace: String, colorIndex: Int) -> some View {
-        let wsSessions = sessions(in: workspace)
+    private func workspaceGroupBlock(workspace: String, wsSessions: [ConversationSession], colorIndex: Int) -> some View {
         let isCollapsed = collapsedWorkspaces.contains(workspace)
         let latestSession = wsSessions.first
-        let hasActiveNeedsYou = engine.needsUserAttentionCount > 0 && engine.activeWorkspaceName == workspace
-        let hasActiveRunning = engine.isRunning && engine.activeWorkspaceName == workspace
+        let waitingSession = wsSessions.first(where: {
+            let rt = engine.runtime(for: $0.id)
+            return rt.pendingApproval != nil || rt.pendingQuestion != nil
+        })
+        let runningSessionInWS = wsSessions.first(where: { engine.runtime(for: $0.id).isRunning })
         let folderTint = colorIndex == 0 ? PGTheme.folderBlue : PGTheme.presetColor(for: colorIndex)
 
         return VStack(alignment: .leading, spacing: 2) {
-            // Workspace Row
             HStack(spacing: 12) {
                 Button(action: {
                     withAnimation(.easeInOut(duration: 0.18)) {
@@ -390,7 +390,7 @@ struct HomeView: View {
                                 .foregroundColor(folderTint)
                         }
                         .overlay(alignment: .topTrailing) {
-                            if hasActiveNeedsYou {
+                            if waitingSession != nil {
                                 Circle()
                                     .fill(PGTheme.attentionDot)
                                     .frame(width: 8, height: 8)
@@ -412,17 +412,20 @@ struct HomeView: View {
                                 }
                             }
 
-                            if hasActiveNeedsYou {
-                                Text("等待确认 · \(engine.needsUserAttentionSummary)")
+                            if let wsWait = waitingSession {
+                                let rt = engine.runtime(for: wsWait.id)
+                                let detail = rt.pendingApproval?.displayTitle ?? rt.pendingQuestion?.question ?? wsWait.title
+                                Text("等待确认 · \(detail)")
                                     .font(.system(size: 13))
                                     .foregroundColor(PGTheme.attentionText)
                                     .lineLimit(1)
-                            } else if hasActiveRunning {
+                            } else if let wsRun = runningSessionInWS {
+                                let rt = engine.runtime(for: wsRun.id)
                                 HStack(spacing: 4) {
                                     Image(systemName: "sparkle")
                                         .font(.system(size: 10, weight: .bold))
                                         .foregroundColor(PGTheme.foxOrange)
-                                    Text(engine.liveFocusText.isEmpty ? "Agent 运行中..." : engine.liveFocusText)
+                                    Text(rt.liveFocusText.isEmpty ? "Agent 运行中..." : rt.liveFocusText)
                                         .font(.system(size: 13))
                                         .foregroundColor(PGTheme.secondaryText)
                                         .lineLimit(1)
@@ -455,7 +458,6 @@ struct HomeView: View {
             }
             .padding(.vertical, 8)
 
-            // Expanded Session Rows under this Workspace
             if !isCollapsed && !wsSessions.isEmpty {
                 VStack(spacing: 2) {
                     ForEach(wsSessions) { session in
@@ -476,22 +478,28 @@ struct HomeView: View {
     }
 
     private func sessionChildRow(_ session: ConversationSession) -> some View {
+        let rt = engine.runtime(for: session.id)
+        let draft = engine.draft(for: session.id)
+        let hasDraft = !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.attachments.isEmpty
+        let isWaiting = rt.pendingApproval != nil || rt.pendingQuestion != nil
         let isCurrent = session.id == engine.activeSessionID
-        let isWaitingHere = isCurrent && engine.needsUserAttentionCount > 0
-        let isRunningHere = isCurrent && engine.isRunning
 
         return Button(action: {
-            onOpenSession(session.id)
+            onOpenSession(session.id, nil)
         }) {
             HStack(spacing: 10) {
-                if isWaitingHere {
+                if isWaiting {
                     Circle()
                         .fill(PGTheme.attentionDot)
                         .frame(width: 7, height: 7)
-                } else if isRunningHere {
+                } else if rt.isRunning {
                     ProgressView()
                         .scaleEffect(0.6)
                         .frame(width: 12, height: 12)
+                } else if rt.bannerError?.isEmpty == false {
+                    Circle()
+                        .fill(PGTheme.dangerStrong)
+                        .frame(width: 7, height: 7)
                 } else {
                     Circle()
                         .fill(isCurrent ? PGTheme.controlBlue : PGTheme.strongBorder)
@@ -499,26 +507,55 @@ struct HomeView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack {
+                    HStack(spacing: 6) {
                         Text(session.title)
-                            .font(.system(size: 14.5, weight: isCurrent ? .semibold : .regular))
+                            .font(.system(size: 14.5, weight: (isCurrent || rt.isRunning || isWaiting) ? .semibold : .regular))
                             .foregroundColor(PGTheme.primaryText)
                             .lineLimit(1)
+
+                        if !rt.queuedPrompts.isEmpty {
+                            Text("队列 \(rt.queuedPrompts.count)")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(PGTheme.controlBlue)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(PGTheme.primaryButtonBg)
+                                .clipShape(Capsule())
+                        } else if hasDraft {
+                            Text("草稿")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(PGTheme.accentAmber)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(PGTheme.warningTint)
+                                .clipShape(Capsule())
+                        }
+
                         Spacer()
                         Text(KettuRelativeTime.string(from: session.updatedAt))
                             .font(.system(size: 11.5))
                             .foregroundColor(PGTheme.faintText)
                     }
 
-                    if isWaitingHere {
-                        Text(engine.needsUserAttentionSummary)
+                    if let approval = rt.pendingApproval {
+                        Text("待确认 · \(approval.displayTitle)")
                             .font(.system(size: 12.5))
                             .foregroundColor(PGTheme.attentionText)
                             .lineLimit(1)
-                    } else if isRunningHere {
-                        Text(engine.liveFocusText.isEmpty ? "正在思考..." : engine.liveFocusText)
+                    } else if let q = rt.pendingQuestion {
+                        Text("Agent 提问 · \(q.question)")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(PGTheme.attentionText)
+                            .lineLimit(1)
+                    } else if rt.isRunning {
+                        Text(rt.liveFocusText.isEmpty ? "正在思考..." : rt.liveFocusText)
                             .font(.system(size: 12.5))
                             .foregroundColor(PGTheme.secondaryText)
+                            .lineLimit(1)
+                    } else if let err = rt.bannerError, !err.isEmpty {
+                        Text("中断 · \(err)")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(PGTheme.dangerStrong)
                             .lineLimit(1)
                     } else {
                         Text(session.previewText)
@@ -605,34 +642,29 @@ struct HomeView: View {
     }
 }
 
-// MARK: - Global Kettu Search Sheet
+// MARK: - Debounced Background Global Search Sheet (Jump to Exact Message + Open Skills)
+
+struct SearchSessionHit: Identifiable {
+    var id: String { "\(sessionID.uuidString)-\(matchedMessageID?.uuidString ?? "title")" }
+    let sessionID: UUID
+    let title: String
+    let workspaceName: String
+    let updatedAt: Date
+    let snippet: String
+    let matchedMessageID: UUID?
+}
 
 struct GlobalSearchSheet: View {
     @Environment(\.presentationMode) private var presentationMode
     @ObservedObject var engine: AgentEngine
-    let onSelectSession: (UUID) -> Void
+    let onSelectSession: (UUID, UUID?) -> Void
 
     @State private var query = ""
-
-    private var matchedSessions: [ConversationSession] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty {
-            return Array(engine.sessions.sorted { $0.updatedAt > $1.updatedAt }.prefix(12))
-        }
-        return engine.sessions.filter { s in
-            s.title.lowercased().contains(q)
-            || s.workspaceName.lowercased().contains(q)
-            || s.messages.contains { $0.content.lowercased().contains(q) }
-        }
-    }
-
-    private var matchedSkills: [AgentSkill] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return [] }
-        return engine.skills.filter {
-            $0.name.lowercased().contains(q) || $0.summary.lowercased().contains(q) || $0.effectiveSlug.lowercased().contains(q)
-        }
-    }
+    @State private var isSearching = false
+    @State private var sessionHits: [SearchSessionHit] = []
+    @State private var skillHits: [AgentSkill] = []
+    @State private var searchTask: Task<Void, Never>? = nil
+    @State private var editingSkill: AgentSkill? = nil
 
     var body: some View {
         NavigationView {
@@ -640,10 +672,12 @@ struct GlobalSearchSheet: View {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .foregroundColor(PGTheme.tertiaryText)
-                    TextField("搜索对话、工作区或技能...", text: $query)
+                    TextField("搜索对话内容、工作区或技能...", text: $query)
                         .font(.system(size: 15))
                         .disableAutocorrection(true)
-                    if !query.isEmpty {
+                    if isSearching {
+                        ProgressView().scaleEffect(0.7)
+                    } else if !query.isEmpty {
                         Button(action: { query = "" }) {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundColor(PGTheme.faintText)
@@ -660,33 +694,42 @@ struct GlobalSearchSheet: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
-                        if !matchedSessions.isEmpty {
-                            Text(query.isEmpty ? "近期对话" : "匹配对话 (\(matchedSessions.count))")
+                        if !sessionHits.isEmpty {
+                            Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "近期对话" : "匹配对话 (\(sessionHits.count))")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(PGTheme.tertiaryText)
                                 .padding(.horizontal, 16)
                                 .padding(.top, 4)
 
-                            ForEach(matchedSessions) { s in
+                            ForEach(sessionHits) { hit in
                                 Button(action: {
                                     presentationMode.wrappedValue.dismiss()
-                                    onSelectSession(s.id)
+                                    onSelectSession(hit.sessionID, hit.matchedMessageID)
                                 }) {
                                     VStack(alignment: .leading, spacing: 3) {
                                         HStack {
-                                            Text(s.title)
+                                            Text(hit.title)
                                                 .font(.system(size: 15, weight: .medium))
                                                 .foregroundColor(PGTheme.primaryText)
                                                 .lineLimit(1)
                                             Spacer()
-                                            Text(KettuRelativeTime.string(from: s.updatedAt))
+                                            Text(KettuRelativeTime.string(from: hit.updatedAt))
                                                 .font(.system(size: 11.5))
                                                 .foregroundColor(PGTheme.faintText)
                                         }
-                                        Text("\(s.workspaceName) · \(s.previewText)")
-                                            .font(.system(size: 13))
-                                            .foregroundColor(PGTheme.tertiaryText)
-                                            .lineLimit(1)
+                                        HStack(spacing: 5) {
+                                            Text(hit.workspaceName)
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundColor(PGTheme.secondaryText)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(PGTheme.elevatedSurface)
+                                                .cornerRadius(5)
+                                            Text(hit.snippet)
+                                                .font(.system(size: 13))
+                                                .foregroundColor(PGTheme.tertiaryText)
+                                                .lineLimit(2)
+                                        }
                                     }
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 10)
@@ -698,34 +741,50 @@ struct GlobalSearchSheet: View {
                             }
                         }
 
-                        if !matchedSkills.isEmpty {
-                            Text("匹配技能 (\(matchedSkills.count))")
+                        if !skillHits.isEmpty {
+                            Text("匹配技能 (\(skillHits.count))")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(PGTheme.tertiaryText)
                                 .padding(.horizontal, 16)
                                 .padding(.top, 10)
 
-                            ForEach(matchedSkills) { sk in
-                                HStack(spacing: 10) {
-                                    Image(systemName: "puzzlepiece.extension.fill")
-                                        .foregroundColor(PGTheme.controlBlue)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(sk.name)
-                                            .font(.system(size: 14.5, weight: .medium))
-                                            .foregroundColor(PGTheme.primaryText)
-                                        Text(sk.summary)
-                                            .font(.system(size: 12.5))
-                                            .foregroundColor(PGTheme.tertiaryText)
-                                            .lineLimit(1)
+                            ForEach(skillHits) { sk in
+                                Button(action: {
+                                    editingSkill = sk
+                                }) {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "puzzlepiece.extension.fill")
+                                            .foregroundColor(sk.isEnabled ? PGTheme.controlBlue : PGTheme.faintText)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(sk.name)
+                                                    .font(.system(size: 14.5, weight: .medium))
+                                                    .foregroundColor(PGTheme.primaryText)
+                                                if !sk.isEnabled {
+                                                    Text("未启用")
+                                                        .font(.system(size: 10))
+                                                        .foregroundColor(PGTheme.faintText)
+                                                }
+                                            }
+                                            Text(sk.summary)
+                                                .font(.system(size: 12.5))
+                                                .foregroundColor(PGTheme.tertiaryText)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(PGTheme.faintText)
                                     }
-                                    Spacer()
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 9)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 8)
+                                .buttonStyle(.plain)
                             }
                         }
 
-                        if matchedSessions.isEmpty && matchedSkills.isEmpty {
+                        if !isSearching && sessionHits.isEmpty && skillHits.isEmpty {
                             VStack(spacing: 8) {
                                 Image(systemName: "magnifyingglass")
                                     .font(.title2)
@@ -748,7 +807,120 @@ struct GlobalSearchSheet: View {
                     Button("完成") { presentationMode.wrappedValue.dismiss() }
                 }
             }
+            .sheet(item: $editingSkill) { sk in
+                SkillEditorSheet(skill: sk) { updated in
+                    engine.saveSkill(updated)
+                    triggerSearch(query, immediate: true)
+                }
+            }
+            .onAppear {
+                triggerSearch(query, immediate: true)
+            }
+            .onChange(of: query) { newQuery in
+                triggerSearch(newQuery, immediate: false)
+            }
+            .onDisappear {
+                searchTask?.cancel()
+            }
         }
         .navigationViewStyle(.stack)
+    }
+
+    private func triggerSearch(_ rawQuery: String, immediate: Bool) {
+        searchTask?.cancel()
+        let sessionsSnapshot = engine.sessions
+        let skillsSnapshot = engine.skills
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmed.isEmpty {
+            isSearching = false
+            sessionHits = sessionsSnapshot
+                .sorted { $0.updatedAt > $1.updatedAt }
+                .prefix(12)
+                .map { s in
+                    SearchSessionHit(
+                        sessionID: s.id,
+                        title: s.title,
+                        workspaceName: s.workspaceName,
+                        updatedAt: s.updatedAt,
+                        snippet: s.previewText,
+                        matchedMessageID: nil
+                    )
+                }
+            skillHits = []
+            return
+        }
+
+        isSearching = true
+        searchTask = Task {
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            guard !Task.isCancelled else { return }
+
+            let result = await Task.detached(priority: .userInitiated) { () -> ([SearchSessionHit], [AgentSkill]) in
+                let needle = trimmed.lowercased()
+                var hits: [SearchSessionHit] = []
+
+                for s in sessionsSnapshot.sorted(by: { $0.updatedAt > $1.updatedAt }) {
+                    let titleHit = s.title.lowercased().contains(needle) || s.workspaceName.lowercased().contains(needle)
+                    var matchedMsg: ChatMessage? = nil
+                    for msg in s.messages.reversed() where msg.role == .user || msg.role == .assistant {
+                        if msg.content.lowercased().contains(needle) {
+                            matchedMsg = msg
+                            break
+                        }
+                    }
+
+                    if let msg = matchedMsg {
+                        let snippet = Self.makeExcerpt(content: msg.content, needle: needle)
+                        hits.append(SearchSessionHit(
+                            sessionID: s.id,
+                            title: s.title,
+                            workspaceName: s.workspaceName,
+                            updatedAt: s.updatedAt,
+                            snippet: snippet,
+                            matchedMessageID: msg.id
+                        ))
+                    } else if titleHit {
+                        hits.append(SearchSessionHit(
+                            sessionID: s.id,
+                            title: s.title,
+                            workspaceName: s.workspaceName,
+                            updatedAt: s.updatedAt,
+                            snippet: s.previewText,
+                            matchedMessageID: nil
+                        ))
+                    }
+                    if hits.count >= 40 { break }
+                }
+
+                let skHits = skillsSnapshot.filter {
+                    $0.name.lowercased().contains(needle)
+                    || $0.summary.lowercased().contains(needle)
+                    || $0.effectiveSlug.lowercased().contains(needle)
+                }
+                return (hits, skHits)
+            }.value
+
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self.sessionHits = result.0
+                self.skillHits = result.1
+                self.isSearching = false
+            }
+        }
+    }
+
+    private nonisolated static func makeExcerpt(content: String, needle: String) -> String {
+        let singleLine = content.replacingOccurrences(of: "\n", with: " ")
+        guard let range = singleLine.range(of: needle, options: [.caseInsensitive]) else {
+            return String(singleLine.prefix(80))
+        }
+        let start = singleLine.index(range.lowerBound, offsetBy: -18, limitedBy: singleLine.startIndex) ?? singleLine.startIndex
+        let end = singleLine.index(range.upperBound, offsetBy: 48, limitedBy: singleLine.endIndex) ?? singleLine.endIndex
+        let prefix = start > singleLine.startIndex ? "…" : ""
+        let suffix = end < singleLine.endIndex ? "…" : ""
+        return "\(prefix)\(singleLine[start..<end])\(suffix)"
     }
 }

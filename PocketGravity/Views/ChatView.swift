@@ -3,25 +3,29 @@ import UIKit
 import Combine
 
 /// Kettu-inspired full-screen Session Thread View (100% iOS 15.0+ native):
-/// - Floating circular glass `<` and `...` top chrome (covers bottom dock completely)
-/// - Neutral translucent user bubbles + bubbleless editorial assistant prose
-/// - Borderless inline tool activity summary expanding onto a thread rail with inline diffs
-/// - Inline bottom `Thinking · Xs` indicator (isolated 1s timer, zero parent redraws)
-/// - Warm terracotta-ringed Approval / Question dock with soft slate-blue primary CTA & "Reply instead"
-/// - Nested two-layer Composer Tray with circular Context Ring Gauge & monochrome inkFill Send/Stop
+/// - Smart auto-scroll that pauses when user scrolls up and floats a "Jump to bottom" button
+/// - Per-session persistent drafts (text + picked attachments survive session switching)
+/// - Full queue editing (send now / edit / move to front / remove)
+/// - Small-screen scrollable `ask_user` dock & explicit Stop button on approval/question docks
+/// - Expandable real disk-based Diffs + inline 1-tap Undo on recent file mutations
+/// - Jump-to-message support from Global Search
 struct ChatView: View {
     @ObservedObject var engine: AgentEngine
     var onBack: () -> Void = {}
+    var scrollTargetMessageID: UUID? = nil
+    var onClearScrollTarget: (() -> Void)? = nil
 
     @State private var inputText = ""
     @State private var composerHeight: CGFloat = 38
-    @State private var pendingAttachments: [MessageAttachment] = []
     @State private var showSessionDrawer = false
     @State private var showPhotoPicker = false
     @State private var showWorkspaceSheet = false
     @State private var isPlanExpanded = false
     @State private var lastAutoScrollTime: TimeInterval = 0
     @State private var exportedToast = false
+
+    // Smart scroll tracking (iOS 15 native: pauses forced scroll when user scrolls up)
+    @State private var isNearBottom: Bool = true
 
     // Windowed rendering for silky 60fps scrolling on long threads
     @State private var visibleWindowCount: Int = 30
@@ -31,16 +35,30 @@ struct ChatView: View {
     @State private var approvalReplyText = ""
     @State private var questionReplyText = ""
 
+    // Queue item editor sheet
+    @State private var editingQueuedItem: QueuedPrompt? = nil
+    @State private var editingQueuedDraft: String = ""
+
+    private var activeDraftAttachments: [MessageAttachment] {
+        engine.draft(for: engine.activeSessionID).attachments
+    }
+
     var body: some View {
         let visibleMessages = engine.activeSession.messages.filter { $0.role == .user || $0.role == .assistant }
         let hiddenCount = max(0, visibleMessages.count - visibleWindowCount)
         let displayedMessages = hiddenCount > 0 ? Array(visibleMessages.suffix(visibleWindowCount)) : visibleMessages
+        let undoableIDs = Set(engine.recentFileChanges.filter { !$0.undone }.map { $0.id })
 
         VStack(spacing: 0) {
             // Minimal Floating Kettu Session Top Bar
             sessionTopBar
 
-            // Quiet Collapsible Plan Strip (only when plan steps exist)
+            // Background-running sibling session strip (when user browses another thread while Agent works!)
+            if let running = engine.runningSession, running.id != engine.activeSessionID {
+                backgroundRunStrip(running)
+            }
+
+            // Quiet Collapsible Plan Strip
             if !engine.activeSession.planSteps.isEmpty {
                 compactPlanStrip
             }
@@ -50,84 +68,120 @@ struct ChatView: View {
                 errorNoticeBanner(err, canRetry: !engine.isRunning && !visibleMessages.isEmpty)
             }
 
-            // Bubbleless Editorial Thread Feed
+            // Bubbleless Editorial Thread Feed + Smart Jump-to-Bottom Pill
             ScrollViewReader { proxy in
-                ScrollView(showsIndicators: false) {
-                    if visibleMessages.isEmpty {
-                        emptySessionHero
-                            .padding(.top, 34)
-                            .padding(.horizontal, 20)
-                            .padding(.bottom, 20)
-                    } else {
-                        LazyVStack(alignment: .leading, spacing: 18) {
-                            if hiddenCount > 0 {
-                                HStack {
-                                    Spacer()
-                                    Button(action: {
-                                        withAnimation(.easeOut(duration: 0.18)) {
-                                            visibleWindowCount += 40
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView(showsIndicators: false) {
+                        if visibleMessages.isEmpty {
+                            emptySessionHero
+                                .padding(.top, 34)
+                                .padding(.horizontal, 20)
+                                .padding(.bottom, 20)
+                        } else {
+                            LazyVStack(alignment: .leading, spacing: 18) {
+                                if hiddenCount > 0 {
+                                    HStack {
+                                        Spacer()
+                                        Button(action: {
+                                            withAnimation(.easeOut(duration: 0.18)) {
+                                                visibleWindowCount += 40
+                                            }
+                                        }) {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: "clock.arrow.circlepath")
+                                                    .font(.system(size: 11))
+                                                Text("加载更早消息（还有 \(hiddenCount) 条）")
+                                                    .font(.system(size: 12, weight: .medium))
+                                            }
+                                            .foregroundColor(PGTheme.secondaryText)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .background(PGTheme.elevatedSurface)
+                                            .clipShape(Capsule())
                                         }
-                                    }) {
-                                        HStack(spacing: 5) {
-                                            Image(systemName: "clock.arrow.circlepath")
-                                                .font(.system(size: 11))
-                                            Text("加载更早消息（还有 \(hiddenCount) 条）")
-                                                .font(.system(size: 12, weight: .medium))
-                                        }
-                                        .foregroundColor(PGTheme.secondaryText)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .background(PGTheme.elevatedSurface)
-                                        .clipShape(Capsule())
+                                        .buttonStyle(.plain)
+                                        Spacer()
                                     }
-                                    .buttonStyle(.plain)
-                                    Spacer()
                                 }
-                            }
 
-                            ForEach(displayedMessages) { msg in
-                                MessageRowView(
-                                    message: msg,
-                                    isLastAssistant: msg.id == visibleMessages.last?.id && msg.role == .assistant && !engine.isRunning,
-                                    onRegenerate: { engine.regenerateLastResponse() },
-                                    onFork: { engine.forkSession(fromMessageID: msg.id) }
-                                )
-                                .equatable()
-                                .id(msg.id)
-                            }
+                                ForEach(displayedMessages) { msg in
+                                    MessageRowView(
+                                        message: msg,
+                                        isLastAssistant: msg.id == visibleMessages.last?.id && msg.role == .assistant && !engine.isRunning,
+                                        undoableChangeIDs: undoableIDs,
+                                        onRegenerate: { engine.regenerateLastResponse() },
+                                        onFork: { engine.forkSession(fromMessageID: msg.id) },
+                                        onUndoChange: { changeID in engine.undoFileChange(id: changeID) }
+                                    )
+                                    .equatable()
+                                    .id(msg.id)
+                                }
 
-                            // Inline Bottom Live Thinking Status (Kettu "::: Thinking · 35s")
-                            if engine.isRunning && engine.pendingApproval == nil && engine.pendingQuestion == nil {
-                                inlineThinkingRow
-                                    .id("INLINE_THINKING")
-                            }
+                                // Inline Bottom Live Thinking Status
+                                if engine.isRunning && engine.pendingApproval == nil && engine.pendingQuestion == nil {
+                                    inlineThinkingRow
+                                        .id("INLINE_THINKING")
+                                }
 
-                            Color.clear.frame(height: 12).id("BOTTOM_ANCHOR")
+                                Color.clear
+                                    .frame(height: 12)
+                                    .id("BOTTOM_ANCHOR")
+                                    .onAppear { isNearBottom = true }
+                                    .onDisappear { isNearBottom = false }
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.top, 10)
+                            .padding(.bottom, 8)
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.top, 10)
-                        .padding(.bottom, 8)
                     }
-                }
-                .background(PGTheme.canvasBackground)
-                .onTapGesture {
-                    dismissKeyboard()
-                }
-                .onChange(of: engine.activeSessionID) { _ in
-                    visibleWindowCount = 30
-                }
-                .onChange(of: visibleMessages.count) { _ in
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                    .background(PGTheme.canvasBackground)
+                    .onTapGesture {
+                        dismissKeyboard()
                     }
-                }
-                .onChange(of: visibleMessages.last?.content) { _ in
-                    if engine.isRunning {
-                        let now = ProcessInfo.processInfo.systemUptime
-                        if now - lastAutoScrollTime >= 0.14 {
-                            lastAutoScrollTime = now
-                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                    .onAppear {
+                        syncDraftFromEngine()
+                        handleScrollTargetIfNeeded(proxy: proxy, visibleMessages: visibleMessages)
+                    }
+                    .onChange(of: engine.activeSessionID) { _ in
+                        visibleWindowCount = 30
+                        isNearBottom = true
+                        syncDraftFromEngine()
+                    }
+                    .onChange(of: scrollTargetMessageID) { _ in
+                        handleScrollTargetIfNeeded(proxy: proxy, visibleMessages: visibleMessages)
+                    }
+                    .onChange(of: visibleMessages.count) { _ in
+                        if isNearBottom {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                            }
                         }
+                    }
+                    .onChange(of: visibleMessages.last?.content) { _ in
+                        if engine.isRunning && isNearBottom {
+                            let now = ProcessInfo.processInfo.systemUptime
+                            if now - lastAutoScrollTime >= 0.14 {
+                                lastAutoScrollTime = now
+                                proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                            }
+                        }
+                    }
+
+                    // Floating "Jump to bottom" circular pill when user scrolled up
+                    if !isNearBottom && !displayedMessages.isEmpty {
+                        Button(action: {
+                            isNearBottom = true
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                            }
+                        }) {
+                            KettuCircleIcon(systemName: "arrow.down", size: 36, iconSize: 14)
+                                .shadow(color: Color.black.opacity(0.14), radius: 8, x: 0, y: 3)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 12)
+                        .transition(.opacity)
                     }
                 }
             }
@@ -150,6 +204,9 @@ struct ChatView: View {
                     }
                 }
         )
+        .onChange(of: inputText) { newText in
+            engine.updateDraftText(newText, for: engine.activeSessionID)
+        }
         .onChange(of: engine.pendingApproval?.id) { _ in
             showApprovalReplyField = false
             approvalReplyText = ""
@@ -162,12 +219,105 @@ struct ChatView: View {
         }
         .sheet(isPresented: $showPhotoPicker) {
             PhotoPickerView { attachment in
-                pendingAttachments.append(attachment)
+                engine.addDraftAttachment(attachment, for: engine.activeSessionID)
             }
         }
         .sheet(isPresented: $showWorkspaceSheet) {
             WorkspaceQuickSheet(engine: engine)
         }
+        .sheet(item: $editingQueuedItem) { item in
+            NavigationView {
+                Form {
+                    Section(header: Text("编辑待发消息")) {
+                        TextEditor(text: $editingQueuedDraft)
+                            .frame(minHeight: 140)
+                            .font(.system(size: 15))
+                    }
+                }
+                .navigationTitle("编辑队列消息")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button("取消") { editingQueuedItem = nil }
+                    }
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("保存") {
+                            engine.updateQueuedFollowUp(item.id, newText: editingQueuedDraft)
+                            editingQueuedItem = nil
+                        }
+                        .disabled(editingQueuedDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+            .navigationViewStyle(.stack)
+        }
+    }
+
+    private func syncDraftFromEngine() {
+        let saved = engine.draft(for: engine.activeSessionID).text
+        if inputText != saved {
+            inputText = saved
+            composerHeight = saved.isEmpty ? 38 : min(110, max(38, CGFloat(saved.components(separatedBy: "\n").count * 22 + 16)))
+        }
+    }
+
+    private func handleScrollTargetIfNeeded(proxy: ScrollViewProxy, visibleMessages: [ChatMessage]) {
+        guard let targetID = scrollTargetMessageID else { return }
+        if let idx = visibleMessages.firstIndex(where: { $0.id == targetID }) {
+            let needed = visibleMessages.count - idx + 5
+            if needed > visibleWindowCount {
+                visibleWindowCount = needed
+            }
+            isNearBottom = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                withAnimation(.easeOut(duration: 0.24)) {
+                    proxy.scrollTo(targetID, anchor: .center)
+                }
+                onClearScrollTarget?()
+            }
+        } else {
+            onClearScrollTarget?()
+        }
+    }
+
+    // MARK: - Background Running Sibling Session Strip
+
+    private func backgroundRunStrip(_ running: ConversationSession) -> some View {
+        let rt = engine.runtime(for: running.id)
+        let isWaiting = rt.pendingApproval != nil || rt.pendingQuestion != nil
+        return Button(action: {
+            engine.selectSession(running.id)
+        }) {
+            HStack(spacing: 8) {
+                if isWaiting {
+                    Image(systemName: "sparkle")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(PGTheme.foxOrange)
+                } else {
+                    ProgressView().scaleEffect(0.62)
+                }
+                Text(isWaiting
+                     ? "「\(running.title)」等待你确认"
+                     : "后台运行中：\(running.title)")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(isWaiting ? PGTheme.attentionText : PGTheme.secondaryText)
+                    .lineLimit(1)
+                Spacer()
+                Text("切换查看")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(PGTheme.controlBlue)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 7)
+            .background(isWaiting ? PGTheme.attentionTint : PGTheme.elevatedSurface)
+            .overlay(
+                Rectangle()
+                    .fill(PGTheme.subtleBorder)
+                    .frame(height: 0.6),
+                alignment: .bottom
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Minimal Floating Kettu Top Bar (< | Title + Subtitle | ...)
@@ -235,10 +385,11 @@ struct ChatView: View {
                     }
 
                     HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 9.5))
+                        Image(systemName: engine.pinnedWorkspaceForActiveSession != nil ? "lock.fill" : "arrow.triangle.branch")
+                            .font(.system(size: 9))
+                        let wsDisplay = engine.pinnedWorkspaceForActiveSession ?? engine.activeWorkspaceName
                         let effortTag = engine.activeProfile.reasoningEffort == .off ? "" : " · \(engine.activeProfile.reasoningEffort.shortLabel)"
-                        Text("\(engine.activeWorkspaceName) · \(engine.activeProfile.model)\(effortTag)")
+                        Text("\(wsDisplay) · \(engine.activeProfile.model)\(effortTag)")
                             .font(.system(size: 11.5))
                             .lineLimit(1)
                     }
@@ -390,7 +541,7 @@ struct ChatView: View {
         .padding(.bottom, 6)
     }
 
-    // MARK: - Inline Bottom Live Thinking Status (Kettu "::: Thinking · 35s")
+    // MARK: - Inline Bottom Live Thinking Status
 
     private var inlineThinkingRow: some View {
         HStack(spacing: 8) {
@@ -410,8 +561,7 @@ struct ChatView: View {
             }
 
             if let started = engine.activeRunStartedAt {
-                Text("·")
-                    .foregroundColor(PGTheme.faintText)
+                Text("·").foregroundColor(PGTheme.faintText)
                 ThinkingElapsedBadge(startedAt: started)
             }
 
@@ -420,7 +570,7 @@ struct ChatView: View {
         .padding(.top, 2)
     }
 
-    // MARK: - Empty Session Hero (Minimal Kettu Style)
+    // MARK: - Empty Session Hero
 
     private var emptySessionHero: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -491,11 +641,10 @@ struct ChatView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Kettu Warm-Ringed Approval Dock (Screen 3 Signature!)
+    // MARK: - Kettu Warm-Ringed Approval Dock (Real Expandable Diff + Reply Instead + Explicit Stop)
 
     private func approvalDock(_ approval: PendingToolApproval) -> some View {
-        VStack(alignment: .leading, spacing: 11) {
-            // Header: Action title on left | Quiet "Reply instead" on right
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.up.to.line")
                     .font(.system(size: 12.5, weight: .semibold))
@@ -516,16 +665,47 @@ struct ChatView: View {
                         Image(systemName: "text.bubble")
                             .font(.system(size: 11.5))
                         Text(showApprovalReplyField ? "收起" : "改口回复")
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                     }
                     .foregroundColor(PGTheme.secondaryText)
                 }
                 .buttonStyle(.plain)
+
+                // Explicit Stop Task button so user can always abort while waiting for approval
+                Button(action: { engine.stopGenerating(for: approval.sessionID) }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 12))
+                        Text("终止")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundColor(PGTheme.dangerStrong)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(PGTheme.dangerTint)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
             }
 
-            // Diff or Structured Payload Preview
+            if let count = approval.matchCount, count > 1 {
+                HStack(spacing: 5) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(PGTheme.accentAmber)
+                    Text("注意：该编辑将在文件中实际匹配并替换 \(count) 处位置，下方为真实行号差异。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(PGTheme.accentAmber)
+                }
+            }
+
             if let diff = approval.diffPreview, !diff.isEmpty {
-                DiffPreviewView(diffText: diff, summary: approval.diffSummary, maxHeight: 145)
+                DiffPreviewView(
+                    diffText: diff,
+                    fullDiffText: approval.fullDiffPreview,
+                    summary: approval.diffSummary,
+                    maxHeight: 150
+                )
             } else {
                 ScrollView {
                     Text(approval.argumentsPretty)
@@ -543,7 +723,6 @@ struct ChatView: View {
                 )
             }
 
-            // Optional inline Reply Instead bar
             if showApprovalReplyField {
                 HStack(spacing: 8) {
                     TextField("告诉 Agent 改为怎么处理...", text: $approvalReplyText)
@@ -562,7 +741,7 @@ struct ChatView: View {
                         approvalReplyText = ""
                         showApprovalReplyField = false
                         dismissKeyboard()
-                        engine.resolveToolApproval(approved: false, customFeedback: feedback)
+                        engine.resolveToolApproval(approved: false, customFeedback: feedback, for: approval.sessionID)
                     }) {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 14, weight: .bold))
@@ -576,9 +755,8 @@ struct ChatView: View {
                 }
             }
 
-            // Stacked Full-Width Kettu Buttons: Soft Slate-Blue Primary + Quiet Matte Secondary
             VStack(spacing: 8) {
-                Button(action: { engine.resolveToolApproval(approved: true) }) {
+                Button(action: { engine.resolveToolApproval(approved: true, for: approval.sessionID) }) {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark")
                             .font(.system(size: 13, weight: .semibold))
@@ -593,7 +771,7 @@ struct ChatView: View {
                 }
                 .buttonStyle(.plain)
 
-                Button(action: { engine.resolveToolApproval(approved: false) }) {
+                Button(action: { engine.resolveToolApproval(approved: false, for: approval.sessionID) }) {
                     HStack(spacing: 6) {
                         Image(systemName: "clock")
                             .font(.system(size: 13, weight: .medium))
@@ -622,10 +800,10 @@ struct ChatView: View {
         .padding(.bottom, 8)
     }
 
-    // MARK: - Kettu Warm-Ringed Interactive Question Dock (ask_user)
+    // MARK: - Small-Screen Safe Scrollable Question Dock (ask_user + Explicit Stop)
 
     private func questionDock(_ question: PendingAgentQuestion) -> some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
                 Image(systemName: "questionmark.bubble")
                     .font(.system(size: 13, weight: .semibold))
@@ -635,52 +813,73 @@ struct ChatView: View {
                     .foregroundColor(PGTheme.primaryText)
                 Spacer()
                 Button(action: {
-                    engine.answerPendingQuestion("跳过此问题，请按最佳默认方案继续")
+                    engine.answerPendingQuestion("跳过此问题，请按最佳默认方案继续", for: question.sessionID)
                 }) {
                     Text("跳过")
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundColor(PGTheme.tertiaryText)
+                }
+                .buttonStyle(.plain)
+
+                Button(action: { engine.stopGenerating(for: question.sessionID) }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 12))
+                        Text("终止")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundColor(PGTheme.dangerStrong)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(PGTheme.dangerTint)
+                    .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
 
-            Text(question.question)
-                .font(.system(size: 14.5))
-                .foregroundColor(PGTheme.proseText)
-                .lineSpacing(2.5)
-                .fixedSize(horizontal: false, vertical: true)
+            // Height-capped internal scroll so long questions & many options never overflow small iPhones
+            ScrollView(showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 9) {
+                    Text(question.question)
+                        .font(.system(size: 14.5))
+                        .foregroundColor(PGTheme.proseText)
+                        .lineSpacing(2.5)
+                        .fixedSize(horizontal: false, vertical: true)
 
-            if !question.options.isEmpty {
-                VStack(spacing: 6) {
-                    ForEach(question.options, id: \.self) { opt in
-                        Button(action: {
-                            questionReplyText = ""
-                            dismissKeyboard()
-                            engine.answerPendingQuestion(opt)
-                        }) {
-                            HStack(spacing: 8) {
-                                Text(opt)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundColor(PGTheme.primaryText)
-                                    .multilineTextAlignment(.leading)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(PGTheme.faintText)
+                    if !question.options.isEmpty {
+                        VStack(spacing: 6) {
+                            ForEach(question.options, id: \.self) { opt in
+                                Button(action: {
+                                    questionReplyText = ""
+                                    dismissKeyboard()
+                                    engine.answerPendingQuestion(opt, for: question.sessionID)
+                                }) {
+                                    HStack(spacing: 8) {
+                                        Text(opt)
+                                            .font(.system(size: 13.5, weight: .medium))
+                                            .foregroundColor(PGTheme.primaryText)
+                                            .multilineTextAlignment(.leading)
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundColor(PGTheme.faintText)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 9)
+                                    .background(PGTheme.composerCard)
+                                    .cornerRadius(12)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .stroke(PGTheme.subtleBorder, lineWidth: 0.7)
+                                    )
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 10)
-                            .background(PGTheme.composerCard)
-                            .cornerRadius(12)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .stroke(PGTheme.subtleBorder, lineWidth: 0.7)
-                            )
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
+            .frame(maxHeight: 220)
 
             HStack(spacing: 8) {
                 TextField("或输入自定义回答...", text: $questionReplyText)
@@ -699,7 +898,7 @@ struct ChatView: View {
                     let ans = questionReplyText
                     questionReplyText = ""
                     dismissKeyboard()
-                    engine.answerPendingQuestion(ans)
+                    engine.answerPendingQuestion(ans, for: question.sessionID)
                 }) {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 14, weight: .bold))
@@ -725,13 +924,13 @@ struct ChatView: View {
         .padding(.bottom, 8)
     }
 
-    // MARK: - Kettu Nested Two-Layer Tray Composer (Outer Tray + Inner Card)
+    // MARK: - Kettu Nested Two-Layer Tray Composer (Editable Queue + Per-Session Drafts)
 
     private var composerTrayBar: some View {
-        let canSend = !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
+        let canSend = !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !activeDraftAttachments.isEmpty
 
         return VStack(spacing: 8) {
-            // Tucked Queued Prompts Tab above Tray (mirrors Kettu ComposerTab)
+            // Tucked Queued Prompts Tab with full edit / reorder / send-now / delete actions
             if !engine.queuedPrompts.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -747,42 +946,63 @@ struct ChatView: View {
                         .background(PGTheme.elevatedSurface)
                         .clipShape(Capsule())
 
-                        ForEach(engine.queuedPrompts) { item in
-                            HStack(spacing: 5) {
-                                Text(item.text.isEmpty ? "[图片]" : item.text)
-                                    .font(.system(size: 12))
-                                    .foregroundColor(PGTheme.primaryText)
-                                    .lineLimit(1)
-                                    .frame(maxWidth: 160, alignment: .leading)
-                                Button(action: { engine.removeQueuedFollowUp(item.id) }) {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 9.5, weight: .bold))
+                        ForEach(Array(engine.queuedPrompts.enumerated()), id: \.element.id) { idx, item in
+                            Menu {
+                                Button(action: { engine.sendQueuedFollowUpNow(item.id) }) {
+                                    Label("立即引导发送", systemImage: "paperplane.fill")
+                                }
+                                Button(action: {
+                                    editingQueuedDraft = item.text
+                                    editingQueuedItem = item
+                                }) {
+                                    Label("编辑消息", systemImage: "pencil")
+                                }
+                                if idx > 0 {
+                                    Button(action: { engine.moveQueuedFollowUpToFront(item.id) }) {
+                                        Label("移至队首", systemImage: "arrow.up.to.line")
+                                    }
+                                }
+                                Divider()
+                                Button(role: .destructive, action: { engine.removeQueuedFollowUp(item.id) }) {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text("\(idx + 1).")
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(PGTheme.faintText)
+                                    Text(item.text.isEmpty ? "[图片]" : item.text)
+                                        .font(.system(size: 12))
+                                        .foregroundColor(PGTheme.primaryText)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: 150, alignment: .leading)
+                                    Image(systemName: "ellipsis")
+                                        .font(.system(size: 10))
                                         .foregroundColor(PGTheme.faintText)
                                 }
-                                .buttonStyle(.plain)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(PGTheme.cardBackground)
+                                .clipShape(Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .stroke(PGTheme.subtleBorder, lineWidth: 0.7)
+                                )
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(PGTheme.cardBackground)
-                            .clipShape(Capsule())
-                            .overlay(
-                                Capsule()
-                                    .stroke(PGTheme.subtleBorder, lineWidth: 0.7)
-                            )
                         }
                     }
                     .padding(.horizontal, 14)
                 }
             }
 
-            // Outer Tray (cornerRadius: 26)
+            // Outer Tray
             VStack(spacing: 8) {
-                // Inner Composer Card (cornerRadius: 18)
+                // Inner Composer Card
                 VStack(alignment: .leading, spacing: 6) {
-                    if !pendingAttachments.isEmpty {
+                    if !activeDraftAttachments.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
-                                ForEach(pendingAttachments) { att in
+                                ForEach(activeDraftAttachments) { att in
                                     ZStack(alignment: .topTrailing) {
                                         if let uiImg = AttachmentStore.shared.cachedImage(for: att) {
                                             Image(uiImage: uiImg)
@@ -793,7 +1013,7 @@ struct ChatView: View {
                                                 .cornerRadius(10)
                                         }
                                         Button(action: {
-                                            pendingAttachments.removeAll { $0.id == att.id }
+                                            engine.removeDraftAttachment(att.id, for: engine.activeSessionID)
                                         }) {
                                             Image(systemName: "xmark.circle.fill")
                                                 .font(.system(size: 15))
@@ -813,7 +1033,9 @@ struct ChatView: View {
                         if inputText.isEmpty {
                             Text(engine.isRunning
                                  ? "运行中可继续输入：排队或立即引导..."
-                                 : (engine.activeSession.mode == .agent ? "向 \(engine.activeProfile.name) 下达任务..." : "输入消息..."))
+                                 : (engine.globalIsRunning
+                                    ? "另一会话运行中，发送将自动排入本会话队列..."
+                                    : (engine.activeSession.mode == .agent ? "向 \(engine.activeProfile.name) 下达任务..." : "输入消息...")))
                                 .font(.system(size: 15.5))
                                 .foregroundColor(PGTheme.faintText)
                                 .padding(.horizontal, 10)
@@ -835,9 +1057,8 @@ struct ChatView: View {
                         .stroke(PGTheme.hairlineBorder, lineWidth: 0.6)
                 )
 
-                // Tray Bottom Control Bar (Quiet Monochrome Tools + Violet Auto + Ring Gauge + inkFill Send/Stop)
+                // Tray Bottom Control Bar
                 HStack(spacing: 8) {
-                    // Attach photo (+)
                     Button(action: { showPhotoPicker = true }) {
                         Image(systemName: "plus")
                             .font(.system(size: 15, weight: .medium))
@@ -852,7 +1073,6 @@ struct ChatView: View {
                     }
                     .buttonStyle(.plain)
 
-                    // Workspace Quick Drawer
                     Button(action: { showWorkspaceSheet = true }) {
                         HStack(spacing: 4) {
                             Image(systemName: "folder")
@@ -874,10 +1094,13 @@ struct ChatView: View {
                     }
                     .buttonStyle(.plain)
 
-                    // Kettu Violet Auto / Warm Ask Policy Pill
                     Button(action: {
-                        engine.settings.approvalPolicy = engine.settings.approvalPolicy == .autoExecute ? .askBeforeMutate : .autoExecute
+                        let next: ApprovalPolicy = engine.settings.approvalPolicy == .autoExecute ? .askBeforeMutate : .autoExecute
+                        engine.settings.approvalPolicy = next
                         engine.saveSettings()
+                        if engine.globalIsRunning && next == .askBeforeMutate {
+                            engine.showToast("已切换至 Ask 模式，将在下一次写入/敏感操作立即生效")
+                        }
                     }) {
                         let isAuto = engine.settings.approvalPolicy == .autoExecute
                         Text(engine.settings.approvalPolicy.shortLabel)
@@ -890,7 +1113,6 @@ struct ChatView: View {
                     }
                     .buttonStyle(.plain)
 
-                    // Context Usage Ring Gauge (tap to /compact when available)
                     if engine.lastContextUsagePercent > 0 || engine.canCompactSession {
                         let pct = engine.lastContextUsagePercent
                         Button(action: {
@@ -916,7 +1138,6 @@ struct ChatView: View {
 
                     Spacer(minLength: 4)
 
-                    // Right Action Cluster: Queue / Steer / Stop OR Monochrome Send
                     if engine.isRunning {
                         if canSend {
                             Button(action: enqueueDraft) {
@@ -946,8 +1167,7 @@ struct ChatView: View {
                             .buttonStyle(.plain)
                         }
 
-                        // Kettu Monochrome inkFill Stop Circle
-                        Button(action: { engine.stopGenerating() }) {
+                        Button(action: { engine.stopGenerating(for: engine.activeSessionID) }) {
                             Image(systemName: "stop.fill")
                                 .font(.system(size: 11, weight: .bold))
                                 .foregroundColor(PGTheme.onInkFill)
@@ -957,7 +1177,6 @@ struct ChatView: View {
                         }
                         .buttonStyle(.plain)
                     } else {
-                        // Kettu Monochrome inkFill Send Circle
                         Button(action: sendMessage) {
                             Image(systemName: "arrow.up")
                                 .font(.system(size: 14, weight: .bold))
@@ -989,32 +1208,37 @@ struct ChatView: View {
     }
 
     private func sendMessage() {
+        let sid = engine.activeSessionID
         let text = inputText
-        let atts = pendingAttachments
+        let atts = activeDraftAttachments
         inputText = ""
         composerHeight = 38
-        pendingAttachments = []
+        engine.clearDraft(for: sid)
+        isNearBottom = true
         dismissKeyboard()
-        engine.sendUserMessage(text: text, attachments: atts)
+        engine.sendUserMessage(text: text, attachments: atts, in: sid)
     }
 
     private func enqueueDraft() {
+        let sid = engine.activeSessionID
         let text = inputText
-        let atts = pendingAttachments
+        let atts = activeDraftAttachments
         inputText = ""
         composerHeight = 38
-        pendingAttachments = []
-        engine.enqueueFollowUp(text: text, attachments: atts)
+        engine.clearDraft(for: sid)
+        engine.enqueueFollowUp(text: text, attachments: atts, in: sid)
     }
 
     private func steerDraft() {
+        let sid = engine.activeSessionID
         let text = inputText
-        let atts = pendingAttachments
+        let atts = activeDraftAttachments
         inputText = ""
         composerHeight = 38
-        pendingAttachments = []
+        engine.clearDraft(for: sid)
+        isNearBottom = true
         dismissKeyboard()
-        engine.steerRunningTurn(text: text, attachments: atts)
+        engine.steerRunningTurn(text: text, attachments: atts, in: sid)
     }
 }
 
@@ -1048,14 +1272,18 @@ private struct ThinkingElapsedBadge: View {
 private struct MessageRowView: View, Equatable {
     let message: ChatMessage
     let isLastAssistant: Bool
+    let undoableChangeIDs: Set<UUID>
     let onRegenerate: () -> Void
     let onFork: () -> Void
+    let onUndoChange: (UUID) -> Void
 
     @State private var showReasoning = false
     @State private var copied = false
 
     static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
-        lhs.message == rhs.message && lhs.isLastAssistant == rhs.isLastAssistant
+        lhs.message == rhs.message
+            && lhs.isLastAssistant == rhs.isLastAssistant
+            && lhs.undoableChangeIDs == rhs.undoableChangeIDs
     }
 
     var body: some View {
@@ -1066,7 +1294,6 @@ private struct MessageRowView: View, Equatable {
         }
     }
 
-    // Neutral matte translucent user bubble (Exact Kettu Screen 3!)
     private var userBubble: some View {
         HStack {
             Spacer(minLength: 48)
@@ -1102,10 +1329,8 @@ private struct MessageRowView: View, Equatable {
         }
     }
 
-    // Completely Bubbleless Assistant Prose directly on Canvas!
     private var assistantEditorialTurn: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Borderless Inline Reasoning Row
             if !message.reasoning.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Button(action: {
@@ -1146,17 +1371,18 @@ private struct MessageRowView: View, Equatable {
                 }
             }
 
-            // Borderless Inline Collapsed Tool Activity Summary (Screen 3 exact rhythm!)
             if !message.toolCalls.isEmpty {
-                TurnToolsGroupView(toolCalls: message.toolCalls)
+                TurnToolsGroupView(
+                    toolCalls: message.toolCalls,
+                    undoableChangeIDs: undoableChangeIDs,
+                    onUndoChange: onUndoChange
+                )
             }
 
-            // Direct Bubbleless Markdown Prose
             if !message.content.isEmpty {
                 MarkdownRendererView(text: message.content, isStreaming: message.isStreaming)
             }
 
-            // Quiet Monochrome Action Row
             if !message.isStreaming && !message.content.isEmpty {
                 HStack(spacing: 16) {
                     Button(action: {
@@ -1207,6 +1433,8 @@ private struct MessageRowView: View, Equatable {
 
 private struct TurnToolsGroupView: View {
     let toolCalls: [ToolCallRecord]
+    let undoableChangeIDs: Set<UUID>
+    let onUndoChange: (UUID) -> Void
     @State private var userExpanded: Bool = false
 
     private var hasActiveTool: Bool {
@@ -1248,13 +1476,13 @@ private struct TurnToolsGroupView: View {
         if let active = toolCalls.last(where: { $0.status == .running || $0.status == .awaitingApproval }) {
             return "正在\(active.displayTitle)..."
         }
-        let editedCount = toolCalls.filter { $0.toolName == "edit_file" || $0.toolName == "write_file" }.count
+        let editedCount = toolCalls.filter { $0.toolName == "edit_file" || $0.toolName == "write_file" || $0.toolName == "delete_file" }.count
         let otherCount = toolCalls.count - editedCount
         if editedCount > 0 && otherCount > 0 {
-            return "修改了 \(editedCount) 个文件，调用了 \(otherCount) 个工具"
+            return "变更了 \(editedCount) 个文件，调用了 \(otherCount) 个工具"
         }
         if editedCount > 0 {
-            return "修改了 \(editedCount) 个文件"
+            return "变更了 \(editedCount) 个文件"
         }
         if toolCalls.count == 1, let first = toolCalls.first {
             return first.displayTitle
@@ -1264,7 +1492,6 @@ private struct TurnToolsGroupView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // Borderless Inline Summary Row (EXACT Kettu Screen 3!)
             Button(action: {
                 withAnimation(.easeInOut(duration: 0.16)) {
                     userExpanded.toggle()
@@ -1305,11 +1532,18 @@ private struct TurnToolsGroupView: View {
             }
             .buttonStyle(.plain)
 
-            // Expanded Kettu Thread Rail with Individual Tool Steps
             if isExpanded {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(toolCalls) { tc in
-                        ToolCallRailRow(record: tc)
+                        ToolCallRailRow(
+                            record: tc,
+                            canUndo: tc.fileChangeID.map { undoableChangeIDs.contains($0) } ?? false,
+                            onUndo: {
+                                if let cid = tc.fileChangeID {
+                                    onUndoChange(cid)
+                                }
+                            }
+                        )
                     }
                 }
                 .padding(.leading, 12)
@@ -1340,53 +1574,74 @@ private struct TurnToolsGroupView: View {
     }
 }
 
-// MARK: - Individual Tool Step Row on the Thread Rail
+// MARK: - Individual Tool Step Row on the Thread Rail (with Real Expandable Diff & Undo)
 
 private struct ToolCallRailRow: View {
     let record: ToolCallRecord
+    let canUndo: Bool
+    let onUndo: () -> Void
     @State private var expanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button(action: {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    expanded.toggle()
-                }
-            }) {
-                HStack(spacing: 7) {
-                    statusDot
+            HStack(spacing: 7) {
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        expanded.toggle()
+                    }
+                }) {
+                    HStack(spacing: 7) {
+                        statusDot
 
-                    Text(record.displayTitle)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(PGTheme.primaryText)
-                        .lineLimit(1)
+                        Text(record.displayTitle)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(PGTheme.primaryText)
+                            .lineLimit(1)
 
-                    Text(record.toolName)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(PGTheme.faintText)
-                        .lineLimit(1)
-
-                    Spacer()
-
-                    if let dur = record.durationText {
-                        Text(dur)
+                        Text(record.toolName)
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(PGTheme.faintText)
+                            .lineLimit(1)
+
+                        Spacer()
+
+                        if let dur = record.durationText {
+                            Text(dur)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(PGTheme.faintText)
+                        }
+
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(PGTheme.faintText)
                     }
-
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 9.5))
-                        .foregroundColor(PGTheme.faintText)
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+                .buttonStyle(.plain)
 
-            // Auto-surface compact diff preview when present and expanded
+                if canUndo && record.status == .completed && !record.isError {
+                    Button(action: onUndo) {
+                        Text("撤销")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(PGTheme.secondaryText)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(PGTheme.elevatedSurface)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
             if expanded {
                 VStack(alignment: .leading, spacing: 6) {
                     if let diff = record.diffPreview, !diff.isEmpty {
-                        DiffPreviewView(diffText: diff, summary: record.diffSummary, maxHeight: 165)
+                        DiffPreviewView(
+                            diffText: diff,
+                            fullDiffText: record.fullDiffPreview,
+                            summary: record.diffSummary,
+                            maxHeight: 170
+                        )
                     }
 
                     Text(AgentToolRegistry.shared.prettyJSON(record.argumentsJSON))
@@ -1411,8 +1666,12 @@ private struct ToolCallRailRow: View {
                     }
                 }
             } else if let diff = record.diffPreview, !diff.isEmpty {
-                // Keep a crisp collapsed diff badge visible inline
-                DiffPreviewView(diffText: diff, summary: record.diffSummary, maxHeight: 110)
+                DiffPreviewView(
+                    diffText: diff,
+                    fullDiffText: record.fullDiffPreview,
+                    summary: record.diffSummary,
+                    maxHeight: 110
+                )
             }
         }
     }

@@ -201,7 +201,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("2.1.0 (Kettu Edition · iOS 15.0+)")
+                        Text("2.2.0 (Kettu Workbench · iOS 15.0+)")
                             .foregroundColor(PGTheme.secondaryText)
                     }
                     HStack {

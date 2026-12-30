@@ -23,10 +23,6 @@ struct PocketGravityApp: App {
     }
 }
 
-/// Kettu-inspired root navigation shell (100% iOS 15.0+ native):
-/// - 4 clean root hubs with a floating frosted 4-icon glass dock + detached circular Compose button
-/// - Above-dock translucent warm-ringed Needs-You bar when an Agent waits for confirmation/answer
-/// - Opening any session pushes full-screen over the dock, hiding the bottom bar completely
 private enum RootModal: String, Identifiable {
     case settings
     case usage
@@ -34,11 +30,16 @@ private enum RootModal: String, Identifiable {
     var id: String { rawValue }
 }
 
+/// Kettu-inspired multi-session root shell (100% iOS 15.0+ native):
+/// - Floating frosted 4-icon dock + detached circular Compose button
+/// - Above-dock warm-ringed status bar targeting whichever exact session needs attention or is running
+/// - Full-screen Session push covering the dock + search message-jump routing + storage-error & toast overlays
 private struct PocketGravityRootView: View {
     @ObservedObject var engine: AgentEngine
 
     @State private var selectedSection: RootSection = .home
     @State private var isSessionOpen: Bool = false
+    @State private var pendingScrollMessageID: UUID? = nil
     @State private var activeModal: RootModal? = nil
     @Namespace private var dockNamespace
 
@@ -80,12 +81,12 @@ private struct PocketGravityRootView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(PGTheme.canvasBackground.ignoresSafeArea())
 
-            // Floating Kettu Bottom Dock + Above-Dock "Needs You" Capsule (hidden inside a Session!)
+            // Floating Kettu Bottom Dock + Above-Dock "Needs You / Running" Bar (hidden inside Session!)
             if !isSessionOpen {
                 VStack(spacing: 10) {
                     Spacer()
 
-                    if engine.needsUserAttentionCount > 0 || engine.isRunning {
+                    if engine.globalNeedsUserAttentionCount > 0 || engine.globalIsRunning {
                         aboveDockStatusBar
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
@@ -106,6 +107,10 @@ private struct PocketGravityRootView: View {
                         withAnimation(.easeInOut(duration: 0.24)) {
                             isSessionOpen = false
                         }
+                    },
+                    scrollTargetMessageID: pendingScrollMessageID,
+                    onClearScrollTarget: {
+                        pendingScrollMessageID = nil
                     }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -113,6 +118,58 @@ private struct PocketGravityRootView: View {
                 .transition(.move(edge: .trailing))
                 .zIndex(10)
             }
+
+            // Global Storage Error Banner & Transient Feedback Toast Overlay
+            VStack(spacing: 8) {
+                if let storageErr = engine.storageErrorBanner, !storageErr.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "externaldrive.badge.exclamationmark")
+                            .foregroundColor(PGTheme.dangerStrong)
+                        Text(storageErr)
+                            .font(.system(size: 12))
+                            .foregroundColor(PGTheme.primaryText)
+                            .lineLimit(2)
+                        Spacer()
+                        Button(action: { engine.retryPendingStorageWrites() }) {
+                            Text("重试保存")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(PGTheme.primaryButtonInk)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(PGTheme.primaryButtonBg)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(PGTheme.dangerTint)
+                    .cornerRadius(14)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(PGTheme.dangerStrong.opacity(0.35), lineWidth: 0.8)
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.top, 6)
+                }
+
+                if let toast = engine.statusToast, !toast.isEmpty {
+                    Text(toast)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(PGTheme.onInkFill)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(PGTheme.inkFill.opacity(0.92))
+                        .clipShape(Capsule())
+                        .shadow(color: Color.black.opacity(0.18), radius: 8, x: 0, y: 4)
+                        .padding(.top, 6)
+                        .transition(.opacity)
+                }
+
+                Spacer()
+            }
+            .zIndex(20)
+            .allowsHitTesting(engine.storageErrorBanner != nil)
         }
         .accentColor(PGTheme.controlBlue)
         .sheet(item: $activeModal) { modal in
@@ -130,8 +187,8 @@ private struct PocketGravityRootView: View {
                 }
                 .navigationViewStyle(.stack)
             case .search:
-                GlobalSearchSheet(engine: engine) { sessionID in
-                    openSession(sessionID)
+                GlobalSearchSheet(engine: engine) { sessionID, messageID in
+                    openSession(sessionID, scrollToMessageID: messageID)
                 }
             }
         }
@@ -146,8 +203,9 @@ private struct PocketGravityRootView: View {
         }
     }
 
-    private func openSession(_ id: UUID) {
+    private func openSession(_ id: UUID, scrollToMessageID: UUID? = nil) {
         engine.selectSession(id)
+        pendingScrollMessageID = scrollToMessageID
         withAnimation(.easeInOut(duration: 0.24)) {
             isSessionOpen = true
         }
@@ -155,17 +213,22 @@ private struct PocketGravityRootView: View {
 
     private func createAndOpenSession(_ workspace: String?) {
         engine.createNewSession(workspace: workspace)
+        pendingScrollMessageID = nil
         withAnimation(.easeInOut(duration: 0.24)) {
             isSessionOpen = true
         }
     }
 
-    // MARK: - Above-Dock Warm-Ringed "Needs You / Running" Bar (Exact Kettu Pattern)
+    // MARK: - Above-Dock Warm-Ringed Status Bar (Multi-Session Targeted!)
 
     private var aboveDockStatusBar: some View {
-        let isAttention = engine.needsUserAttentionCount > 0
+        let isAttention = engine.globalNeedsUserAttentionCount > 0
+        let targetID = engine.attentionSessionID ?? engine.activeRunningSessionID ?? engine.activeSessionID
+        let targetSession = engine.sessions.first(where: { $0.id == targetID })
+        let targetRuntime = engine.runtime(for: targetID)
+
         return Button(action: {
-            openSession(engine.activeSessionID)
+            openSession(targetID, scrollToMessageID: nil)
         }) {
             HStack(spacing: 10) {
                 HStack(spacing: 2) {
@@ -181,13 +244,15 @@ private struct PocketGravityRootView: View {
                 .padding(.leading, 2)
 
                 VStack(alignment: .leading, spacing: 1.5) {
-                    Text(isAttention ? "\(engine.needsUserAttentionCount) 待你确认" : "Agent 运行中")
+                    Text(isAttention
+                         ? "\(engine.globalNeedsUserAttentionCount) 待你确认"
+                         : "运行中 · \(targetSession?.title ?? "Agent")")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(PGTheme.primaryText)
                         .lineLimit(1)
                     Text(isAttention
-                         ? engine.needsUserAttentionSummary
-                         : (engine.liveFocusText.isEmpty ? engine.activeSession.title : engine.liveFocusText))
+                         ? engine.globalAttentionSummary
+                         : (targetRuntime.liveFocusText.isEmpty ? "正在思考与执行工具..." : targetRuntime.liveFocusText))
                         .font(.system(size: 12))
                         .foregroundColor(PGTheme.secondaryText)
                         .lineLimit(1)
@@ -219,11 +284,11 @@ private struct PocketGravityRootView: View {
     // MARK: - Floating Frosted 4-Icon Capsule + Detached Circular Compose Button
 
     private var floatingGlassDock: some View {
-        HStack(spacing: 12) {
-            // 4-Icon Glass Capsule
+        let overviewHasDot = engine.globalNeedsUserAttentionCount > 0 || !engine.failedSessions.isEmpty
+        return HStack(spacing: 12) {
             HStack(spacing: 2) {
                 dockItem(.home, icon: "house", activeIcon: "house.fill", hasDot: false)
-                dockItem(.overview, icon: "square.grid.2x2", activeIcon: "square.grid.2x2.fill", hasDot: engine.needsUserAttentionCount > 0)
+                dockItem(.overview, icon: "square.grid.2x2", activeIcon: "square.grid.2x2.fill", hasDot: overviewHasDot)
                 dockItem(.skills, icon: "puzzlepiece.extension", activeIcon: "puzzlepiece.extension.fill", hasDot: false)
                 dockItem(.workspaces, icon: "folder", activeIcon: "folder.fill", hasDot: false)
             }
@@ -240,7 +305,6 @@ private struct PocketGravityRootView: View {
             )
             .shadow(color: Color.black.opacity(0.16), radius: 14, x: 0, y: 6)
 
-            // Detached Circular Compose Button (Kettu Signature)
             Button(action: {
                 createAndOpenSession(nil)
             }) {
