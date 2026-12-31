@@ -83,12 +83,18 @@ private final class ByteBufferedSSEDelegate: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
         if isErrorStatus {
-            errorBody.append(data)
+            if errorBody.count < 16_384 {
+                errorBody.append(data.prefix(16_384 - errorBody.count))
+            }
             lock.unlock()
             return
         }
 
         lineBuffer.append(data)
+        if lineBuffer.count > 8_388_608 {
+            // Hard cap malformed single SSE line without newline to protect older iPhones from OOM
+            lineBuffer = Data(lineBuffer.suffix(65_536))
+        }
         var completedLines: [String] = []
 
         while let newlineIndex = lineBuffer.firstIndex(of: 0x0A) {

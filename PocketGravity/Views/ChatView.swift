@@ -926,10 +926,71 @@ struct ChatView: View {
 
     // MARK: - Kettu Nested Two-Layer Tray Composer (Editable Queue + Per-Session Drafts)
 
+    private struct SlashCommandOption: Identifiable {
+        let id: String
+        let command: String
+        let title: String
+        let icon: String
+    }
+
+    private static let allSlashCommands: [SlashCommandOption] = [
+        SlashCommandOption(id: "compact", command: "/compact", title: "压缩历史上下文", icon: "arrow.down.right.and.arrow.up.left"),
+        SlashCommandOption(id: "new", command: "/new", title: "新建对话", icon: "square.and.pencil"),
+        SlashCommandOption(id: "undo", command: "/undo", title: "撤销上次文件修改", icon: "arrow.uturn.backward"),
+        SlashCommandOption(id: "auto", command: "/auto", title: "切换自动执行 (Auto)", icon: "bolt.fill"),
+        SlashCommandOption(id: "ask", command: "/ask", title: "切换写入前确认 (Ask)", icon: "shield.fill"),
+        SlashCommandOption(id: "workspace", command: "/workspace", title: "打开工作区文件", icon: "folder"),
+        SlashCommandOption(id: "export", command: "/export", title: "复制对话 Markdown", icon: "doc.on.doc")
+    ]
+
+    private var matchingSlashCommands: [SlashCommandOption] {
+        let trimmed = inputText.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("/"), !trimmed.contains("\n"), !trimmed.contains(" ") else { return [] }
+        let lower = trimmed.lowercased()
+        if lower == "/" { return Self.allSlashCommands }
+        return Self.allSlashCommands.filter { $0.command.hasPrefix(lower) }
+    }
+
     private var composerTrayBar: some View {
         let canSend = !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !activeDraftAttachments.isEmpty
+        let slashMatches = matchingSlashCommands
 
         return VStack(spacing: 8) {
+            // Kettu-style Floating Slash Command Suggestions
+            if !slashMatches.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(slashMatches) { item in
+                            Button(action: {
+                                executeSlashCommand(item.command)
+                            }) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: item.icon)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(PGTheme.controlBlue)
+                                    Text(item.command)
+                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(PGTheme.primaryText)
+                                    Text(item.title)
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(PGTheme.tertiaryText)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(PGTheme.cardBackground)
+                                .clipShape(Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .stroke(PGTheme.hairlineBorder, lineWidth: 0.7)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                }
+            }
+
             // Tucked Queued Prompts Tab with full edit / reorder / send-now / delete actions
             if !engine.queuedPrompts.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1208,6 +1269,10 @@ struct ChatView: View {
     }
 
     private func sendMessage() {
+        let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if activeDraftAttachments.isEmpty, handleSlashCommandIfMatched(trimmed) {
+            return
+        }
         let sid = engine.activeSessionID
         let text = inputText
         let atts = activeDraftAttachments
@@ -1217,6 +1282,56 @@ struct ChatView: View {
         isNearBottom = true
         dismissKeyboard()
         engine.sendUserMessage(text: text, attachments: atts, in: sid)
+    }
+
+    @discardableResult
+    private func handleSlashCommandIfMatched(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        let known = ["/compact", "/new", "/undo", "/auto", "/ask", "/workspace", "/export"]
+        guard known.contains(lower) else { return false }
+        executeSlashCommand(lower)
+        return true
+    }
+
+    private func executeSlashCommand(_ command: String) {
+        let sid = engine.activeSessionID
+        inputText = ""
+        composerHeight = 38
+        engine.clearDraft(for: sid)
+        dismissKeyboard()
+
+        switch command {
+        case "/compact":
+            if engine.canCompactSession {
+                engine.compactCurrentSession()
+            } else {
+                engine.showToast("当前对话轮次较少，暂无需压缩")
+            }
+        case "/new":
+            engine.createNewSession()
+            engine.showToast("已新建对话")
+        case "/undo":
+            if let latest = engine.recentFileChanges.first(where: { $0.workspace == engine.activeWorkspaceName && !$0.undone }) {
+                engine.undoFileChange(latest)
+            } else {
+                engine.showToast("当前工作区暂无可撤销的文件修改")
+            }
+        case "/auto":
+            engine.settings.approvalPolicy = .autoExecute
+            engine.saveSettings()
+            engine.showToast("已切换为 Auto 自动执行模式")
+        case "/ask":
+            engine.settings.approvalPolicy = .askBeforeMutate
+            engine.saveSettings()
+            engine.showToast("已切换为 Ask 写入前确认模式")
+        case "/workspace":
+            showWorkspaceSheet = true
+        case "/export":
+            UIPasteboard.general.string = engine.exportActiveSessionMarkdown()
+            engine.showToast("已复制完整对话 Markdown")
+        default:
+            break
+        }
     }
 
     private func enqueueDraft() {

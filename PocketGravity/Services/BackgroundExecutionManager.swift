@@ -6,8 +6,8 @@ import UserNotifications
 /// Keeps active Agent streaming / reasoning / tool loops alive when the user switches apps
 /// or locks the screen on iOS 15, using:
 /// 1. Standard UIBackgroundTask (~30s grace window).
-/// 2. Optional zero-volume silent audio loop with `.mixWithOthers` ONLY while `isRunning == true`
-///    (does NOT interrupt music/videos and releases immediately when generation finishes).
+/// 2. Optional zero-volume silent audio loop with `.mixWithOthers` ONLY while `isExecutionActive == true`,
+///    with automatic `AVAudioSession.interruptionNotification` recovery after phone calls, Siri, or alarms.
 /// 3. Optional local notification when a background task completes or awaits tool approval.
 @MainActor
 final class BackgroundExecutionManager {
@@ -16,10 +16,30 @@ final class BackgroundExecutionManager {
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var silentPlayer: AVAudioPlayer?
     private var audioSessionActive = false
+    private var isExecutionActive = false
+    private var wantsKeepAliveAudio = false
+    private var interruptionObserver: NSObjectProtocol?
 
-    private init() {}
+    private init() {
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let userInfo = notification.userInfo,
+                  let typeVal = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeVal) else {
+                return
+            }
+            Task { @MainActor in
+                self?.handleAudioInterruption(type)
+            }
+        }
+    }
 
     func beginExecution(keepAliveAudio: Bool) {
+        isExecutionActive = true
+        wantsKeepAliveAudio = keepAliveAudio
         startSystemBackgroundTask()
         if keepAliveAudio {
             startSilentAudioKeepAlive()
@@ -27,12 +47,38 @@ final class BackgroundExecutionManager {
     }
 
     func endExecution() {
+        isExecutionActive = false
+        wantsKeepAliveAudio = false
         stopSilentAudioKeepAlive()
         endSystemBackgroundTask()
     }
 
     var isInBackground: Bool {
         UIApplication.shared.applicationState != .active
+    }
+
+    private func handleAudioInterruption(_ type: AVAudioSession.InterruptionType) {
+        switch type {
+        case .began:
+            silentPlayer?.pause()
+        case .ended:
+            guard isExecutionActive, wantsKeepAliveAudio else { return }
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true)
+                audioSessionActive = true
+                if let player = silentPlayer {
+                    player.play()
+                } else {
+                    startSilentAudioKeepAlive()
+                }
+            } catch {
+                // Keep system background task active even if audio cannot resume
+            }
+        @unknown default:
+            break
+        }
     }
 
     // MARK: - 1. Standard iOS Background Task
@@ -54,7 +100,7 @@ final class BackgroundExecutionManager {
         }
     }
 
-    // MARK: - 2. Zero-Volume Non-Intrusive Silent Audio Keep-Alive (Only During Active Runs)
+    // MARK: - 2. Zero-Volume Non-Intrusive Silent Audio Keep-Alive
 
     private func startSilentAudioKeepAlive() {
         guard silentPlayer?.isPlaying != true else { return }
@@ -73,7 +119,6 @@ final class BackgroundExecutionManager {
             player.play()
             self.silentPlayer = player
         } catch {
-            // Gracefully fall back to standard backgroundTask if audio session cannot activate
             self.silentPlayer = nil
         }
     }
@@ -85,7 +130,7 @@ final class BackgroundExecutionManager {
         }
         if audioSessionActive {
             audioSessionActive = false
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            try? AVAudioSession.sharedInstance().setActive(false)
         }
     }
 

@@ -135,6 +135,15 @@ final class SkillManager {
         }
     }
 
+    private func safeSkillDirectory(for rawSlug: String) -> URL? {
+        let cleanSlug = sanitizeSlug(rawSlug)
+        guard !cleanSlug.isEmpty, cleanSlug != ".", cleanSlug != ".." else { return nil }
+        let root = skillsRoot.standardizedFileURL
+        let dir = root.appendingPathComponent(cleanSlug, isDirectory: true).standardizedFileURL
+        guard dir.path != root.path, dir.path.hasPrefix(root.path + "/") else { return nil }
+        return dir
+    }
+
     // MARK: - Save / Delete
 
     @discardableResult
@@ -142,13 +151,14 @@ final class SkillManager {
         var normalized = skill
         normalized.slug = sanitizeSlug(skill.slug.isEmpty ? skill.name : skill.slug)
         writeSkillMarkdownToDisk(normalized)
-        let dir = skillsRoot.appendingPathComponent(normalized.slug, isDirectory: true)
-        normalized.referenceFiles = listReferenceFiles(in: dir, excluding: "SKILL.md")
+        if let dir = safeSkillDirectory(for: normalized.slug) {
+            normalized.referenceFiles = listReferenceFiles(in: dir, excluding: "SKILL.md")
+        }
         return normalized
     }
 
     func deleteSkill(_ skill: AgentSkill) {
-        let dir = skillsRoot.appendingPathComponent(skill.effectiveSlug, isDirectory: true)
+        guard let dir = safeSkillDirectory(for: skill.effectiveSlug) else { return }
         try? fm.removeItem(at: dir)
     }
 
@@ -250,16 +260,20 @@ final class SkillManager {
 
     func readSkillForAgent(nameOrSlug: String, referenceFile: String?, skills: [AgentSkill]) throws -> String {
         let target = nameOrSlug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard let skill = skills.first(where: {
+        let enabledSkills = skills.filter { $0.isEnabled }
+        let searchPool = enabledSkills.isEmpty ? skills : enabledSkills
+        guard let skill = searchPool.first(where: {
             $0.effectiveSlug.lowercased() == target || $0.name.lowercased() == target
-        }) ?? skills.first(where: {
+        }) ?? searchPool.first(where: {
             $0.effectiveSlug.lowercased().contains(target) || $0.name.lowercased().contains(target)
         }) else {
-            let names = skills.filter { $0.isEnabled }.map { "\($0.effectiveSlug) (\($0.name))" }.joined(separator: ", ")
-            throw SkillImportError.notFound("\(nameOrSlug)。当前可用技能：\(names)")
+            let names = enabledSkills.map { "\($0.effectiveSlug) (\($0.name))" }.joined(separator: ", ")
+            throw SkillImportError.notFound("\(nameOrSlug)。当前已启用技能：\(names.isEmpty ? "无" : names)")
         }
 
-        let dir = skillsRoot.appendingPathComponent(skill.effectiveSlug, isDirectory: true).standardizedFileURL
+        guard let dir = safeSkillDirectory(for: skill.effectiveSlug) else {
+            throw SkillImportError.notFound(nameOrSlug)
+        }
 
         if let ref = referenceFile?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty {
             let cleaned = ref.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -419,19 +433,22 @@ final class SkillManager {
 
     private func sanitizeSlug(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let replaced = trimmed.replacingOccurrences(of: "[/\\\\:*?\"<>|\\s]+", with: "-", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let noTraversal = trimmed.replacingOccurrences(of: "..", with: "-")
+        let replaced = noTraversal.replacingOccurrences(of: "[/\\\\:*?\"<>|\\s]+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-."))
         return replaced.isEmpty ? "skill-\(UUID().uuidString.prefix(6).lowercased())" : replaced
     }
 
     private func normalizeGitHubRawURL(_ raw: String) -> String {
-        // Convert https://github.com/user/repo/blob/main/path/SKILL.md
-        // -> https://raw.githubusercontent.com/user/repo/main/path/SKILL.md
-        if raw.contains("github.com/") && raw.contains("/blob/") {
-            return raw
+        var cleaned = raw
+        if let qIdx = cleaned.firstIndex(of: "?"), cleaned.contains("github.com/") {
+            cleaned = String(cleaned[..<qIdx])
+        }
+        if cleaned.contains("github.com/") && cleaned.contains("/blob/") {
+            return cleaned
                 .replacingOccurrences(of: "https://github.com/", with: "https://raw.githubusercontent.com/")
                 .replacingOccurrences(of: "/blob/", with: "/")
         }
-        return raw
+        return cleaned
     }
 }
